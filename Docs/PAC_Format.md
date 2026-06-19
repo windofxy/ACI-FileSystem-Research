@@ -308,6 +308,28 @@ Each FHM blob
   optional nested FHM children
 ```
 
+## Archive Padding
+
+Empirical samples from the game show that bare `DPL/PAC` archives are padded to a `0x800` byte boundary after the final used root FHM stream.
+
+The padding is not necessarily zero-filled. Original files can also contain non-zero bytes in the data-section gaps before the first root stream or between root streams. These bytes appear to be builder residue rather than referenced payload, but they matter for byte-exact repacking.
+
+`ACI-File-Tools` therefore writes an archive sidecar during full PAC export:
+
+```text
+_pac_archive.metadata.json
+```
+
+This sidecar records:
+
+- original file size
+- last used data offset
+- `0x800` data alignment
+- tail padding size
+- original bytes for all PAC padding regions when available
+
+When packing, the tool preserves those original padding region bytes if the source tree still maps cleanly to the same gaps. If a modified resource changes the data end or removes a gap, the packer falls back to zero padding up to the `0x800` boundary.
+
 ## What Is Directly Proven vs Inferred
 
 Directly proven by code:
@@ -320,6 +342,7 @@ Directly proven by code:
 - compressed streams are split into `DPLCompressionHeader + payload` blocks
 - block payload may be XOR-decoded before decompression
 - decompressed output is parsed as a recursive `FHM`
+- bare `DPL/PAC` output is padded to a `0x800` byte boundary after the final used data stream
 
 Reasonable but still partly inferred:
 

@@ -54,6 +54,7 @@ from app.pac_parser import (
     parse_pac_file,
     read_fhm_blob,
     read_fhm_blob_with_compression_headers,
+    write_pac_archive_metadata_json,
     write_export_metadata_json,
 )
 
@@ -703,6 +704,7 @@ class PACExplorerPage(QWidget):
         in_flight: dict[Future[tuple[int, str]], tuple[int, PACDirectoryEntry]] = {}
 
         try:
+            self._write_archive_metadata_for_export(output_base)
             with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="pac-export") as executor:
                 while pending_roots or in_flight:
                     while pending_roots and len(in_flight) < max_workers and not canceled:
@@ -768,6 +770,13 @@ class PACExplorerPage(QWidget):
             )
 
         self.file_label.setText(f"Exported {exported_count} root FHM container(s) into {Path(output_base).name}.")
+
+    def _write_archive_metadata_for_export(self, output_base: str) -> None:
+        if self._is_merged_mode:
+            return
+        if self._current_pac is None:
+            return
+        write_pac_archive_metadata_json(output_base, self._current_pac)
 
     @staticmethod
     def _recommended_export_workers(total_roots: int) -> int:

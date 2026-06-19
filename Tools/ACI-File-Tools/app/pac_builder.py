@@ -18,6 +18,8 @@ from app.pac_parser import (
     _FHM_ITEM_HEADER_STRUCT,
     _FHM_ITEM_TYPE_CHILD,
     _FHM_ITEM_TYPE_NORMAL,
+    PAC_ARCHIVE_METADATA_FILE_NAME,
+    PAC_DATA_ALIGNMENT,
     get_xor_key,
     parse_fhm_container,
     parse_pac_file,
@@ -110,6 +112,7 @@ class PACArchiveSource:
     total_file_count: int
     total_container_count: int
     warnings: list[PACPackWarning]
+    archive_metadata: dict[str, object] | None = None
 
 
 @dataclass(slots=True)
@@ -154,6 +157,9 @@ class BuiltPACInfo:
     total_container_count: int
     total_payload_size: int
     directory_size: int
+    data_end: int
+    tail_padding_size: int
+    tail_padding_bytes: bytes | None
     output_size: int
     roots: list[BuiltPACRootInfo]
     output_path: Path | None = None
@@ -192,6 +198,7 @@ def load_pac_pack_source(
 ) -> PACArchiveSource:
     source_dir = Path(path)
     _validate_directory_path(source_dir)
+    archive_metadata = _read_archive_metadata(source_dir)
 
     root_names: set[str] = set()
     for child in sorted(source_dir.iterdir(), key=lambda item: (item.name.casefold(), item.name)):
@@ -216,6 +223,7 @@ def load_pac_pack_source(
             total_file_count=total_file_count,
             total_container_count=total_container_count,
             warnings=warnings,
+            archive_metadata=archive_metadata,
         )
 
     single_root = _load_root_source(source_dir)
@@ -228,6 +236,7 @@ def load_pac_pack_source(
         total_file_count=single_root.total_file_count,
         total_container_count=single_root.total_container_count,
         warnings=list(single_root.warnings),
+        archive_metadata=archive_metadata,
     )
 
 
@@ -264,11 +273,13 @@ def pack_directory_to_pac(
     progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> BuiltPACInfo:
     archive_source = load_pac_pack_source(source) if isinstance(source, (str, Path)) else source
-    pac_bytes, info = pack_directory_to_pac_bytes(archive_source, output_path, progress_callback=progress_callback)
+    built_roots = _build_roots(archive_source, progress_callback=progress_callback)
+    info = _build_archive_info(archive_source, built_roots, Path(output_path))
+    pac_bytes = _build_archive_bytes(built_roots, info, archive_source)
     target = Path(output_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(pac_bytes)
-    _validate_packed_pac(target, _build_roots(archive_source, build_compression_blocks=False))
+    _validate_packed_pac(target, built_roots)
     info.output_path = target
     return info
 
@@ -281,7 +292,7 @@ def pack_directory_to_pac_bytes(
     archive_source = load_pac_pack_source(source) if isinstance(source, (str, Path)) else source
     built_roots = _build_roots(archive_source, progress_callback=progress_callback)
     info = _build_archive_info(archive_source, built_roots, Path(output_path) if output_path is not None else None)
-    pac_bytes = _build_archive_bytes(built_roots, info)
+    pac_bytes = _build_archive_bytes(built_roots, info, archive_source)
     return pac_bytes, info
 
 
@@ -421,7 +432,7 @@ def _build_archive_info(
         previous_original_end = original_data_offset + original_disk_size
         root_infos.append(root_info)
 
-    output_size = data_end
+    output_size, tail_padding_size, tail_padding_bytes = _compute_output_size_with_tail_padding(source, data_end)
     return BuiltPACInfo(
         source_root=source.source_dir,
         mode=source.mode,
@@ -430,6 +441,9 @@ def _build_archive_info(
         total_container_count=source.total_container_count,
         total_payload_size=sum(root.total_payload_size for root in root_infos),
         directory_size=directory_size,
+        data_end=data_end,
+        tail_padding_size=tail_padding_size,
+        tail_padding_bytes=tail_padding_bytes,
         output_size=output_size,
         roots=root_infos,
         output_path=output_path,
@@ -475,12 +489,15 @@ def _build_root_info(
         )
 
     header_meta = source.root_header_metadata
+    range_types = _range_types_by_index(source)
     original_header_sizes = {
         0: _optional_int(header_meta.get("CPUMemorySize"), "CPUMemorySize", source.root_metadata_path),
         1: _optional_int(header_meta.get("GPUMemorySize"), "GPUMemorySize", source.root_metadata_path),
         2: _optional_int(header_meta.get("SharedMemorySize"), "SharedMemorySize", source.root_metadata_path),
     }
 
+    if source.root_container is None:
+        raise ValueError(f"{source.root_dir.name}: non-deleted root is missing a source container.")
     original_payload_by_type = _aggregate_by_memory_type(source.original_segment_totals)
     current_payload_by_type = _aggregate_by_memory_type(layout.current_segment_totals)
     current_header_sizes: dict[int, int] = {}
@@ -505,7 +522,7 @@ def _build_root_info(
         if use_original_disk_size
         else sum(_DPL_COMPRESSION_HEADER_STRUCT.size + block.disk_size for block in layout.compressed_blocks)
     )
-    ranges = _build_range_infos(source, layout, root_hash_id, current_header_sizes)
+    ranges = _build_range_infos(source, layout, root_hash_id)
     return BuiltPACRootInfo(
         source_root=source.root_dir,
         root_metadata_path=source.root_metadata_path,
@@ -527,7 +544,7 @@ def _build_root_info(
     )
 
 
-def _build_archive_bytes(built_roots: list[_BuiltRoot], info: BuiltPACInfo) -> bytes:
+def _build_archive_bytes(built_roots: list[_BuiltRoot], info: BuiltPACInfo, archive_source: PACArchiveSource) -> bytes:
     pac_bytes = bytearray(info.output_size)
     first_version, first_date = _archive_version_date(built_roots)
     _DPL_HEADER_STRUCT.pack_into(
@@ -544,32 +561,32 @@ def _build_archive_bytes(built_roots: list[_BuiltRoot], info: BuiltPACInfo) -> b
     data_cursor = _DPL_HEADER_STRUCT.size + info.directory_size
     for built_root in built_roots:
         root_info = built_root.info
-        source = built_root.source
+        root_source = built_root.source
         layout = built_root.layout
-        header_meta = source.root_header_metadata
+        header_meta = root_source.root_header_metadata
 
         _FHM_HEADER_STRUCT.pack_into(
             pac_bytes,
             directory_cursor,
             b"FHM\x01",
-            _require_int(header_meta, "VersionRaw", source.root_metadata_path),
-            _require_int(header_meta, "DateRaw", source.root_metadata_path),
+            _require_int(header_meta, "VersionRaw", root_source.root_metadata_path),
+            _require_int(header_meta, "DateRaw", root_source.root_metadata_path),
             len(root_info.ranges),
             root_info.metadata_size,
             root_info.memory_size,
             root_info.cpu_memory_size,
             root_info.gpu_memory_size,
             root_info.shared_memory_size,
-            _require_int(header_meta, "CPUAlignment", source.root_metadata_path),
-            _require_int(header_meta, "GPUAlignment", source.root_metadata_path),
-            _require_int(header_meta, "SharedAlignment", source.root_metadata_path),
+            _require_int(header_meta, "CPUAlignment", root_source.root_metadata_path),
+            _require_int(header_meta, "GPUAlignment", root_source.root_metadata_path),
+            _require_int(header_meta, "SharedAlignment", root_source.root_metadata_path),
             0 if root_info.is_deleted else root_info.data_offset,
             root_info.disk_size,
             root_info.group_id,
             root_info.root_hash_id,
             root_info.seed,
             1 if root_info.is_deleted else 0,
-            _optional_int(header_meta.get("TrailingByte", 0), "TrailingByte", source.root_metadata_path),
+            _optional_int(header_meta.get("TrailingByte", 0), "TrailingByte", root_source.root_metadata_path),
         )
         directory_cursor += _FHM_HEADER_STRUCT.size
 
@@ -587,7 +604,7 @@ def _build_archive_bytes(built_roots: list[_BuiltRoot], info: BuiltPACInfo) -> b
             continue
 
         if layout is None:
-            raise ValueError(f"{source.root_dir.name}: non-deleted root is missing layout bytes.")
+            raise ValueError(f"{root_source.root_dir.name}: non-deleted root is missing layout bytes.")
         if data_cursor < root_info.data_offset:
             data_cursor = root_info.data_offset
         for block in layout.compressed_blocks:
@@ -605,6 +622,8 @@ def _build_archive_bytes(built_roots: list[_BuiltRoot], info: BuiltPACInfo) -> b
             pac_bytes[payload_offset:payload_offset + block.disk_size] = block.payload
             data_cursor = payload_offset + block.disk_size
 
+    _apply_tail_padding_bytes(pac_bytes, info)
+    _apply_padding_regions(pac_bytes, archive_source, built_roots)
     return bytes(pac_bytes)
 
 
@@ -622,16 +641,28 @@ def _build_range_infos(
     source: PACPackSource,
     layout: _BuildLayout,
     root_hash_id: int,
-    current_header_sizes: dict[int, int],
 ) -> list[BuiltPACRangeInfo]:
     original_ranges = source.root_ranges_metadata
     range_types = _range_types_by_index(source)
+    if source.root_container is None:
+        raise ValueError(f"{source.root_dir.name}: non-deleted root is missing a source container.")
+    range_totals = _collect_range_payload_totals(
+        source.root_container,
+        range_types,
+        use_current_sizes=True,
+    )
+    original_range_totals = _collect_range_payload_totals(
+        source.root_container,
+        range_types,
+        use_current_sizes=False,
+    )
     range_infos: list[BuiltPACRangeInfo] = []
     for index, range_meta in enumerate(original_ranges):
         original_size = _require_int(range_meta, "Size", source.root_metadata_path)
         alignment = _require_int(range_meta, "Alignment", source.root_metadata_path)
         memory_type = range_types[index]
-        computed_size = current_header_sizes.get(memory_type, 0) + alignment
+        payload_delta = range_totals.get(index, 0) - original_range_totals.get(index, 0)
+        computed_size = original_size + max(0, payload_delta)
         current_size = max(original_size, computed_size)
 
         range_infos.append(
@@ -752,6 +783,144 @@ def _build_deleted_range_infos(source: PACPackSource, root_hash_id: int) -> list
     return range_infos
 
 
+def _compute_output_size_with_tail_padding(source: PACArchiveSource, data_end: int) -> tuple[int, int, bytes | None]:
+    tail_padding = _tail_padding_bytes_from_metadata(source, data_end)
+    if tail_padding is not None:
+        return data_end + len(tail_padding), len(tail_padding), tail_padding
+
+    output_size = _align_up(data_end, PAC_DATA_ALIGNMENT)
+    return output_size, output_size - data_end, None
+
+
+def _apply_tail_padding_bytes(pac_bytes: bytearray, info: BuiltPACInfo) -> None:
+    if info.tail_padding_size <= 0:
+        return
+
+    if info.tail_padding_bytes is None:
+        return
+    if len(info.tail_padding_bytes) != info.tail_padding_size:
+        raise ValueError("Archive tail padding size changed while packing.")
+    pac_bytes[info.data_end:info.output_size] = info.tail_padding_bytes
+
+
+def _apply_padding_regions(pac_bytes: bytearray, source: PACArchiveSource, built_roots: list[_BuiltRoot]) -> None:
+    regions = _padding_regions_from_metadata(source)
+    if not regions:
+        return
+
+    current_gaps = _current_padding_regions(source, built_roots, len(pac_bytes))
+    for original_start, size, kind, padding in regions:
+        current_start = current_gaps.get((original_start, kind))
+        if current_start is None:
+            continue
+        current_end = current_start + size
+        if current_start < 0 or current_end > len(pac_bytes):
+            continue
+        pac_bytes[current_start:current_end] = padding
+
+
+def _padding_regions_from_metadata(source: PACArchiveSource) -> list[tuple[int, int, str, bytes]]:
+    if source.archive_metadata is None:
+        return []
+
+    archive = source.archive_metadata.get("Archive")
+    if not isinstance(archive, dict):
+        return []
+
+    raw_regions = archive.get("PaddingRegions")
+    if not isinstance(raw_regions, list):
+        return []
+
+    regions: list[tuple[int, int, str, bytes]] = []
+    metadata_path = source.source_dir / PAC_ARCHIVE_METADATA_FILE_NAME
+    for raw_region in raw_regions:
+        if not isinstance(raw_region, dict):
+            continue
+        start = raw_region.get("Start")
+        size = raw_region.get("Size")
+        kind = raw_region.get("Kind")
+        hex_text = raw_region.get("Hex")
+        if not isinstance(start, int) or not isinstance(size, int) or size <= 0:
+            continue
+        if not isinstance(kind, str):
+            kind = "DataGap"
+        if not isinstance(hex_text, str):
+            continue
+        try:
+            padding = bytes.fromhex(hex_text)
+        except ValueError as exc:
+            raise ValueError(f"{metadata_path}: padding region at {start} is not valid hexadecimal.") from exc
+        if len(padding) != size:
+            raise ValueError(f"{metadata_path}: padding region at {start} has Size {size}, but Hex is {len(padding)} bytes.")
+        regions.append((start, size, kind, padding))
+    return regions
+
+
+def _current_padding_regions(
+    source: PACArchiveSource,
+    built_roots: list[_BuiltRoot],
+    output_size: int,
+) -> dict[tuple[int, str], int]:
+    current_regions: dict[tuple[int, str], int] = {}
+    original_cursor = _source_data_section_start(source)
+    current_cursor = _DPL_HEADER_STRUCT.size + sum(
+        _FHM_HEADER_STRUCT.size + len(built_root.info.ranges) * _PAC_MEMORY_RANGE_STRUCT.size
+        for built_root in built_roots
+    )
+
+    for built_root in built_roots:
+        source_root = built_root.source
+        root_info = built_root.info
+        if root_info.is_deleted:
+            continue
+
+        original_offset = _require_int(
+            source_root.root_header_metadata,
+            "DataOffset",
+            source_root.root_metadata_path,
+        )
+        original_disk_size = _require_int(
+            source_root.root_header_metadata,
+            "DiskSize",
+            source_root.root_metadata_path,
+        )
+
+        original_gap_size = max(0, original_offset - original_cursor)
+        current_gap_size = max(0, root_info.data_offset - current_cursor)
+        if original_gap_size > 0 and current_gap_size >= original_gap_size:
+            current_regions[(original_cursor, "DataGap")] = current_cursor
+
+        original_cursor = max(original_cursor, original_offset + original_disk_size)
+        current_cursor = max(current_cursor, root_info.data_offset + root_info.disk_size)
+
+    original_tail_size = _original_tail_size(source, original_cursor)
+    current_tail_size = max(0, output_size - current_cursor)
+    if original_tail_size > 0 and current_tail_size >= original_tail_size and original_cursor == current_cursor:
+        current_regions[(original_cursor, "Tail")] = current_cursor
+
+    return current_regions
+
+
+def _source_data_section_start(source: PACArchiveSource) -> int:
+    directory_size = sum(
+        _FHM_HEADER_STRUCT.size + len(root.root_ranges_metadata) * _PAC_MEMORY_RANGE_STRUCT.size
+        for root in source.roots
+    )
+    return _DPL_HEADER_STRUCT.size + directory_size
+
+
+def _original_tail_size(source: PACArchiveSource, original_data_end: int) -> int:
+    if source.archive_metadata is None:
+        return 0
+    archive = source.archive_metadata.get("Archive")
+    if not isinstance(archive, dict):
+        return 0
+    file_size = archive.get("FileSize")
+    if not isinstance(file_size, int):
+        return 0
+    return max(0, file_size - original_data_end)
+
+
 def _infer_orphan_range_memory_types(source: PACPackSource) -> list[int]:
     header_meta = source.root_header_metadata
     header_sizes = {
@@ -786,6 +955,18 @@ def _infer_orphan_range_memory_types(source: PACPackSource) -> list[int]:
 
 
 def _range_types_by_index(source: PACPackSource) -> dict[int, int]:
+    explicit_types: dict[int, int] = {}
+    has_explicit_types = True
+    for index, range_meta in enumerate(source.root_ranges_metadata):
+        memory_type = range_meta.get("MemoryType")
+        if not isinstance(memory_type, int):
+            has_explicit_types = False
+            break
+        explicit_types[index] = memory_type
+
+    if has_explicit_types:
+        return explicit_types
+
     inferred_types = _infer_orphan_range_memory_types(source)
     return {index: inferred_types[index] for index in range(len(source.root_ranges_metadata))}
 
@@ -1371,6 +1552,48 @@ def _read_json(path: Path) -> dict[str, object]:
     if not isinstance(data, dict):
         raise ValueError(f"Expected a JSON object in {path}.")
     return data
+
+
+def _read_archive_metadata(source_dir: Path) -> dict[str, object] | None:
+    metadata_path = source_dir / PAC_ARCHIVE_METADATA_FILE_NAME
+    if not metadata_path.is_file():
+        return None
+    return _read_json(metadata_path)
+
+
+def _tail_padding_bytes_from_metadata(source: PACArchiveSource, data_end: int) -> bytes | None:
+    if source.archive_metadata is None:
+        return None
+
+    archive = source.archive_metadata.get("Archive")
+    if not isinstance(archive, dict):
+        return None
+
+    original_data_end = archive.get("DataEnd")
+    if isinstance(original_data_end, int) and data_end != original_data_end:
+        return None
+
+    tail_hex = archive.get("TailPaddingHex")
+    if isinstance(tail_hex, str):
+        try:
+            tail_padding = bytes.fromhex(tail_hex)
+        except ValueError as exc:
+            raise ValueError(
+                f"{source.source_dir / PAC_ARCHIVE_METADATA_FILE_NAME}: TailPaddingHex is not valid hexadecimal."
+            ) from exc
+
+        tail_size = archive.get("TailPaddingSize")
+        if isinstance(tail_size, int) and tail_size != len(tail_padding):
+            raise ValueError(
+                f"{source.source_dir / PAC_ARCHIVE_METADATA_FILE_NAME}: TailPaddingSize does not match TailPaddingHex length."
+            )
+        return tail_padding
+
+    tail_size = archive.get("TailPaddingSize")
+    if isinstance(tail_size, int) and tail_size >= 0:
+        return bytes(tail_size)
+
+    return None
 
 
 def _require_mapping(data: dict[str, object], key: str, path: Path) -> dict[str, object]:

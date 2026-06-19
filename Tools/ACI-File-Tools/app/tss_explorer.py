@@ -50,6 +50,7 @@ from app.pac_parser import (
     parse_tss_file,
     read_fhm_blob_from_buffer,
     read_fhm_blob_with_compression_headers_from_buffer,
+    write_pac_archive_metadata_json,
     write_export_metadata_json,
 )
 
@@ -666,6 +667,7 @@ class TSSExplorerPage(QWidget):
         try:
             for tss_file in self._tss_files:
                 tss_target_dir = Path(output_base) / tss_file.path.stem
+                write_pac_archive_metadata_json(tss_target_dir, tss_file.pac_file)
                 pac_bytes = tss_file.path.read_bytes()[tss_file.inner_offset:]
                 for header in tss_file.pac_file.fhm_headers:
                     if progress.wasCanceled():
@@ -729,6 +731,7 @@ class TSSExplorerPage(QWidget):
 
         exported_count = 0
         try:
+            self._write_current_tss_archive_metadata(target_base)
             for item_index, list_item in enumerate(filtered_items, start=1):
                 if progress.wasCanceled():
                     raise RuntimeError("Export canceled.")
@@ -752,6 +755,13 @@ class TSSExplorerPage(QWidget):
         self.file_label.setText(
             f"Exported {exported_count} filtered entr{'y' if exported_count == 1 else 'ies'} into {target_base.name}."
         )
+
+    def _write_current_tss_archive_metadata(self, target_base: Path) -> None:
+        if self._current_tss_index is None:
+            return
+        if self._current_tss_index < 0 or self._current_tss_index >= len(self._tss_files):
+            return
+        write_pac_archive_metadata_json(target_base, self._tss_files[self._current_tss_index].pac_file)
 
     def _describe_filtered_export(self, data: tuple[str, int]) -> str:
         item_kind, index = data

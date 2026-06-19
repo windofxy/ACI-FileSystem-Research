@@ -597,6 +597,8 @@ class PACPackerPage(QWidget):
             ("Warnings", str(len(self._source.warnings)) if self._source is not None else "0"),
             ("Directory Size", f"{info.directory_size} bytes"),
             ("Payload Size", f"{info.total_payload_size} bytes"),
+            ("Data End", f"{info.data_end} bytes"),
+            ("Tail Padding", f"{info.tail_padding_size} bytes"),
             ("Output Size", f"{info.output_size} bytes"),
         ]
 

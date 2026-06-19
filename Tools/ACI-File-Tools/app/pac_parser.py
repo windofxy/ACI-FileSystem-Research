@@ -23,6 +23,8 @@ _FHM_ITEM_TYPE_CHILD = 1
 _DPL_COMPRESS_TYPE_LZ77 = 0
 _DPL_COMPRESS_TYPE_DEFLATE = 1
 _DPL_COMPRESS_TYPE_NONE = 2
+PAC_ARCHIVE_METADATA_FILE_NAME = "_pac_archive.metadata.json"
+PAC_DATA_ALIGNMENT = 0x800
 
 @dataclass(frozen=True, slots=True)
 class ResourceTypeInfo:
@@ -1159,6 +1161,50 @@ def write_export_metadata_json(
     return metadata_path
 
 
+def build_pac_archive_metadata(
+    pac_file: PACFile,
+    *,
+    include_tail_padding_bytes: bool = True,
+) -> dict[str, object]:
+    data_end = _get_pac_data_end(pac_file)
+    tail_padding_size = max(0, pac_file.file_size - data_end)
+    padding_regions = _get_pac_padding_regions(pac_file)
+    metadata: dict[str, object] = {
+        "Archive": {
+            "Format": "DPL/PAC",
+            "Path": str(pac_file.path),
+            "FileName": pac_file.path.name,
+            "FileSize": pac_file.file_size,
+            "DataEnd": data_end,
+            "TailPaddingSize": tail_padding_size,
+            "DataAlignment": PAC_DATA_ALIGNMENT,
+            "IsAlignedToDataAlignment": pac_file.file_size == _align_up(data_end, PAC_DATA_ALIGNMENT),
+            "PaddingRegions": [
+                _serialize_pac_padding_region(pac_file.path, region, include_tail_padding_bytes)
+                for region in padding_regions
+            ],
+        }
+    }
+    if include_tail_padding_bytes and tail_padding_size > 0:
+        metadata["Archive"]["TailPaddingHex"] = _read_tail_padding_hex(pac_file.path, data_end, tail_padding_size)
+    return metadata
+
+
+def write_pac_archive_metadata_json(
+    output_dir: str | Path,
+    pac_file: PACFile,
+    *,
+    include_tail_padding_bytes: bool = True,
+) -> Path:
+    metadata_path = Path(output_dir) / PAC_ARCHIVE_METADATA_FILE_NAME
+    metadata = build_pac_archive_metadata(
+        pac_file,
+        include_tail_padding_bytes=include_tail_padding_bytes,
+    )
+    metadata_path.write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
+    return metadata_path
+
+
 def _advance_export_progress(
     progress_callback: Callable[[int, int, str], None],
     progress_state: list[int],
@@ -1283,6 +1329,74 @@ def _format_resource_magic(raw: bytes) -> str:
         else:
             chars.append(f"\\x{value:02X}")
     return "".join(chars)
+
+
+def _get_pac_data_end(pac_file: PACFile) -> int:
+    ends = [
+        header.data_offset + header.disk_size
+        for header in pac_file.fhm_headers
+        if not header.is_deleted and header.data_offset >= 0 and header.disk_size >= 0
+    ]
+    return max(ends, default=_DPL_HEADER_STRUCT.size)
+
+
+def _get_pac_data_section_start(pac_file: PACFile) -> int:
+    directory_size = sum(
+        _FHM_HEADER_STRUCT.size + len(header.memory_ranges) * _MEMORY_RANGE_STRUCT.size
+        for header in pac_file.fhm_headers
+    )
+    return _DPL_HEADER_STRUCT.size + directory_size
+
+
+def _get_pac_padding_regions(pac_file: PACFile) -> list[tuple[int, int, str]]:
+    regions: list[tuple[int, int, str]] = []
+    cursor = _get_pac_data_section_start(pac_file)
+    data_headers = sorted(
+        (
+            header for header in pac_file.fhm_headers
+            if not header.is_deleted and header.data_offset >= 0 and header.disk_size >= 0
+        ),
+        key=lambda header: header.data_offset,
+    )
+    for header in data_headers:
+        if header.data_offset > cursor:
+            regions.append((cursor, header.data_offset - cursor, "DataGap"))
+        cursor = max(cursor, header.data_offset + header.disk_size)
+
+    if pac_file.file_size > cursor:
+        regions.append((cursor, pac_file.file_size - cursor, "Tail"))
+    return regions
+
+
+def _serialize_pac_padding_region(
+    path: Path,
+    region: tuple[int, int, str],
+    include_padding_bytes: bool,
+) -> dict[str, object]:
+    start, size, kind = region
+    metadata: dict[str, object] = {
+        "Kind": kind,
+        "Start": start,
+        "Size": size,
+    }
+    if include_padding_bytes and size > 0:
+        metadata["Hex"] = _read_padding_hex(path, start, size)
+    return metadata
+
+
+def _read_padding_hex(path: Path, start: int, size: int) -> str:
+    if size <= 0:
+        return ""
+    with path.open("rb") as stream:
+        stream.seek(start)
+        padding = stream.read(size)
+    return padding.hex()
+
+
+def _read_tail_padding_hex(path: Path, data_end: int, tail_padding_size: int) -> str:
+    if tail_padding_size <= 0:
+        return ""
+    return _read_padding_hex(path, data_end, tail_padding_size)
 
 
 def _is_valid_date_parts(year: int, month: int, day: int) -> bool:
