@@ -15,7 +15,7 @@ APP_STYLE = """
 }
 .nicegui-content { padding: 0; align-items: stretch; }
 .sidebar { background: var(--sidebar); padding: 18px 14px; }
-.brand { padding: 8px 8px 24px; }
+.brand { padding: 8px 8px 18px; }
 .brand-icon {
     display: grid; place-items: center; width: 42px; height: 42px;
     border: 1px solid #5d4a33; border-radius: 10px; background: #352b22;
@@ -23,9 +23,9 @@ APP_STYLE = """
 }
 .brand-title { font-size: 16px; font-weight: 700; }
 .brand-subtitle, .muted { color: var(--muted); font-size: 13px; }
-.nav-group { margin-bottom: 18px; }
+.nav-group { margin-bottom: 12px; }
 .nav-title { padding: 0 10px 3px; color: var(--muted); font-size: 12px; font-weight: 600; }
-.nav-button { color: #c2cfd5; border: 1px solid transparent; border-radius: 7px; min-height: 40px; }
+.nav-button { color: #c2cfd5; border: 1px solid transparent; border-radius: 7px; min-height: 36px; }
 .nav-button .q-icon { font-size: 18px; margin-right: 11px; }
 .nav-button.active { color: var(--accent); background: #342c24; border-color: #584633; }
 .workbench { width: 100%; max-width: 1680px; margin-inline: auto; padding: 28px clamp(18px, 3vw, 44px) 40px; gap: 20px; }
@@ -63,6 +63,16 @@ APP_STYLE = """
 .metadata-section { border-top: 1px solid var(--line); }
 .metadata-section .q-item { padding-inline: 0; }
 .diff-values td { white-space: normal; overflow-wrap: anywhere; }
+.text-value {
+    display: grid; gap: 4px; width: 100%; padding: 9px 0;
+    border-top: 1px solid var(--line); overflow-wrap: anywhere;
+}
+.font-atlas {
+    min-height: 180px; height: min(48vh, 480px); border: 1px solid var(--line);
+    background-color: #0c1317;
+    background-image: conic-gradient(#152026 25%, #0c1317 0 50%, #152026 0 75%, #0c1317 0);
+    background-size: 22px 22px;
+}
 .metrics { width: 100%; gap: 9px; }
 .metric { min-width: 98px; flex: 1; gap: 1px; padding: 11px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
 .metric-value { font-size: 20px; font-weight: 650; font-variant-numeric: tabular-nums; }

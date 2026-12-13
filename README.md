@@ -3,7 +3,7 @@ File system research of Ace Combat: Infinity
 
 ## ACI File Tools
 
-The NiceGUI desktop app includes PAC, TSS and FHM explorers and packers, plus PAC Diff. The explorers support nested FHM navigation, resource searches and exports with JSON metadata. PAC Explorer can also merge a directory of `DATA*.PAC` archives.
+The NiceGUI desktop app includes PAC, TSS and FHM explorers and packers, PAC Diff, and the font and text tools from ACI-Localization-Research. The explorers support nested FHM navigation, resource searches and exports with JSON metadata. PAC Explorer can also merge a directory of `DATA*.PAC` archives.
 
 Set up the app on Windows with Python 3.11 and Microsoft Edge WebView2.
 
@@ -17,3 +17,9 @@ py -3.11 -m venv .venv
 Use `run_with_console.bat` to see startup and operation logs. To open the same interface in your browser, run `run_with_console.bat --browser`. The server listens on `127.0.0.1` in either mode and reads and writes local paths.
 
 For PAC and TSS rebuilds, keep the exported `*.metadata.json` files alongside their folders and payloads. FHM Packer takes a regular folder tree and builds files and nested folders into a standalone FHM.
+
+**Fonts** includes UIFONT View for inspecting glyphs and NUT atlases, and UIFONT Create for standalone atlas generation and template-based UIFONT, UITX and NUT rebuilds. Keep the template's sibling assets in their exported directory tree. The app bundles Microsoft DirectXTex's `texconv.exe` for DXT5 conversion. [DirectXTex license](Tools/ACI-File-Tools/thirdparty/DirectXTex-LICENSE.txt)
+
+**Text** includes ACT viewing, JSON and ParaTranz conversion, batch translation with UTF-16BE charset exports, and ACETable viewing, editing and LVST export.
+
+Import an existing `uifont_creation_config.json` from UIFont Create or `ace_text_translation_config.json` from ACEText Translate. The app saves local copies in `Tools/ACI-File-Tools/config`. These configs can contain absolute paths to fonts, templates and translations, so Git ignores them.

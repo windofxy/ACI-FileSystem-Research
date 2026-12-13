@@ -1,11 +1,16 @@
 from functools import partial
+from pathlib import Path
 
 from nicegui import ui
 
 from app.diff_page import DiffPage
 from app.explorer import ExplorerPage
+from app.font_create import UIFontCreatePage
+from app.font_view import UIFontViewPage
 from app.packer import PackerPage
+from app.text_pages import ACETablePage, ACETextPage
 from app.theme import APP_STYLE
+from app.translation_page import TranslationPage
 from app.ui_common import Tasks
 
 
@@ -17,6 +22,12 @@ TOOLS = {
     'TSS Packer': ('layers', 'Rebuild a TSS package or batch from exported folders.'),
     'FHM Packer': ('create_new_folder', 'Build a standalone FHM from a local folder tree.'),
     'PAC Diff': ('difference', 'Compare original and rebuilt PAC roots by HashID.'),
+    'UIFont View': ('font_download', 'Inspect UIFONT blocks, glyph metrics and NUT atlas pages.'),
+    'UIFont Create': ('format_size', 'Create a standalone atlas or rebuild a UIFONT package from a template.'),
+    'ACEText View': ('subtitles', 'Inspect ACT strings and convert between ACT, JSON and ParaTranz.'),
+    'ACEText Translate': ('translate', 'Apply ParaTranz translations to multiple ACTs and export UTF-16BE charsets.'),
+    'ACETable View': ('table_rows', 'Inspect LVST rows and columns and export JSON.'),
+    'ACETable Edit': ('edit_note', 'Edit LVST cells, validate their encoding and export a rebuilt table.'),
 }
 
 
@@ -27,9 +38,15 @@ def index() -> None:
     views = {}
     nav_buttons = {}
     selected = None
+    table_editor = None
+
+    async def open_table_editor(path: Path) -> None:
+        switch('ACETable Edit')
+        assert table_editor is not None
+        await table_editor.open_file(path)
 
     def switch(name: str) -> None:
-        nonlocal selected
+        nonlocal selected, table_editor
         if name == selected:
             return
         if selected is not None:
@@ -45,8 +62,20 @@ def index() -> None:
                     ExplorerPage(name.split()[0], tasks)
                 elif name.endswith('Packer'):
                     PackerPage(name.split()[0], tasks)
-                else:
+                elif name == 'PAC Diff':
                     DiffPage(tasks)
+                elif name == 'UIFont View':
+                    UIFontViewPage(tasks)
+                elif name == 'UIFont Create':
+                    UIFontCreatePage(tasks)
+                elif name == 'ACEText View':
+                    ACETextPage(tasks)
+                elif name == 'ACEText Translate':
+                    TranslationPage(tasks)
+                elif name == 'ACETable View':
+                    ACETablePage(tasks, edit=False, open_editor=open_table_editor)
+                else:
+                    table_editor = ACETablePage(tasks, edit=True)
             views[name] = view
         views[name].set_visibility(True)
         nav_buttons[name].classes(add='active').props('aria-current=page')
@@ -61,6 +90,8 @@ def index() -> None:
             ('Explore', ('PAC Explorer', 'TSS Explorer', 'FHM Explorer')),
             ('Pack', ('PAC Packer', 'TSS Packer', 'FHM Packer')),
             ('Compare', ('PAC Diff',)),
+            ('Fonts', ('UIFont View', 'UIFont Create')),
+            ('Text', ('ACEText View', 'ACEText Translate', 'ACETable View', 'ACETable Edit')),
         ):
             with ui.column().classes('nav-group w-full gap-1'):
                 ui.label(group).classes('nav-title')

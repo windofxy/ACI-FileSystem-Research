@@ -1,1 +1,4 @@
 nicegui[native]==4.2.0
+freetype-py==2.5.1
+rectangle-packer==2.1.0
+Pillow==12.2.0
