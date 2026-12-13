@@ -1,2 +1,19 @@
 # ACI-FileSystem-Research
 File system research of Ace Combat: Infinity
+
+## ACI File Tools
+
+The NiceGUI desktop app includes PAC, TSS and FHM explorers and packers, plus PAC Diff. The explorers support nested FHM navigation, resource searches and exports with JSON metadata. PAC Explorer can also merge a directory of `DATA*.PAC` archives.
+
+Set up the app on Windows with Python 3.11 and Microsoft Edge WebView2.
+
+```powershell
+cd Tools/ACI-File-Tools
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\run_gui.bat
+```
+
+Use `run_with_console.bat` to see startup and operation logs. To open the same interface in your browser, run `run_with_console.bat --browser`. The server listens on `127.0.0.1` in either mode and reads and writes local paths.
+
+For PAC and TSS rebuilds, keep the exported `*.metadata.json` files alongside their folders and payloads. FHM Packer takes a regular folder tree and builds files and nested folders into a standalone FHM.

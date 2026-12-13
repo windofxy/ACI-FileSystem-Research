@@ -13,6 +13,7 @@ from app.pac_builder import (
     pack_directory_to_pac_bytes,
     preview_pac_pack_info,
 )
+from app.pac_parser import PAC_ARCHIVE_METADATA_FILE_NAME
 
 
 _TSS_NAME_RE = re.compile(r"^[^\\\\/:*?\"<>|]+$")
@@ -59,7 +60,14 @@ def load_tss_pack_source(path: str | Path) -> TSSPackSource:
         raise ValueError(f"Invalid TSS source directory name: {tss_name}")
 
     archive_source = load_pac_pack_source(source_dir)
-    wrapper_bytes = _infer_wrapper_bytes(tss_name)
+    archive_metadata = archive_source.archive_metadata or {}
+    wrapper = archive_metadata.get("TSS")
+    if wrapper is None:
+        wrapper_bytes = _infer_wrapper_bytes(tss_name)
+    elif isinstance(wrapper, dict) and isinstance(wrapper.get("WrapperHex"), str):
+        wrapper_bytes = bytes.fromhex(wrapper["WrapperHex"])
+    else:
+        raise ValueError(f"Invalid TSS wrapper metadata in {source_dir}.")
     return TSSPackSource(
         source_dir=source_dir,
         tss_name=tss_name,
@@ -74,6 +82,13 @@ def load_tss_batch_source(path: str | Path) -> TSSBatchSource:
         raise FileNotFoundError(f"TSS source directory does not exist: {source_dir}")
     if not source_dir.is_dir():
         raise ValueError(f"TSS source path is not a directory: {source_dir}")
+
+    if (
+        (source_dir / PAC_ARCHIVE_METADATA_FILE_NAME).is_file()
+        or source_dir.with_name(f"{source_dir.name}.metadata.json").is_file()
+        or any(re.fullmatch(r"0x[0-9a-fA-F]{1,8}\.metadata\.json", child.name) for child in source_dir.iterdir())
+    ):
+        return TSSBatchSource(source_dir, "single", [load_tss_pack_source(source_dir)])
 
     child_dirs = [child for child in sorted(source_dir.iterdir(), key=lambda item: (item.name.casefold(), item.name)) if child.is_dir()]
     packages: list[TSSPackSource] = []

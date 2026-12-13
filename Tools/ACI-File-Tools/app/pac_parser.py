@@ -1165,6 +1165,7 @@ def build_pac_archive_metadata(
     pac_file: PACFile,
     *,
     include_tail_padding_bytes: bool = True,
+    tss_offset: int | None = None,
 ) -> dict[str, object]:
     data_end = _get_pac_data_end(pac_file)
     tail_padding_size = max(0, pac_file.file_size - data_end)
@@ -1180,13 +1181,17 @@ def build_pac_archive_metadata(
             "DataAlignment": PAC_DATA_ALIGNMENT,
             "IsAlignedToDataAlignment": pac_file.file_size == _align_up(data_end, PAC_DATA_ALIGNMENT),
             "PaddingRegions": [
-                _serialize_pac_padding_region(pac_file.path, region, include_tail_padding_bytes)
+                _serialize_pac_padding_region(pac_file.path, region, include_tail_padding_bytes, tss_offset or 0)
                 for region in padding_regions
             ],
         }
     }
     if include_tail_padding_bytes and tail_padding_size > 0:
-        metadata["Archive"]["TailPaddingHex"] = _read_tail_padding_hex(pac_file.path, data_end, tail_padding_size)
+        metadata["Archive"]["TailPaddingHex"] = _read_padding_hex(
+            pac_file.path, data_end + (tss_offset or 0), tail_padding_size,
+        )
+    if tss_offset is not None:
+        metadata["TSS"] = {"WrapperHex": _read_padding_hex(pac_file.path, 0, tss_offset)}
     return metadata
 
 
@@ -1195,11 +1200,13 @@ def write_pac_archive_metadata_json(
     pac_file: PACFile,
     *,
     include_tail_padding_bytes: bool = True,
+    tss_offset: int | None = None,
 ) -> Path:
     metadata_path = Path(output_dir) / PAC_ARCHIVE_METADATA_FILE_NAME
     metadata = build_pac_archive_metadata(
         pac_file,
         include_tail_padding_bytes=include_tail_padding_bytes,
+        tss_offset=tss_offset,
     )
     metadata_path.write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
     return metadata_path
@@ -1372,6 +1379,7 @@ def _serialize_pac_padding_region(
     path: Path,
     region: tuple[int, int, str],
     include_padding_bytes: bool,
+    base_offset: int,
 ) -> dict[str, object]:
     start, size, kind = region
     metadata: dict[str, object] = {
@@ -1380,7 +1388,7 @@ def _serialize_pac_padding_region(
         "Size": size,
     }
     if include_padding_bytes and size > 0:
-        metadata["Hex"] = _read_padding_hex(path, start, size)
+        metadata["Hex"] = _read_padding_hex(path, start + base_offset, size)
     return metadata
 
 
@@ -1391,12 +1399,6 @@ def _read_padding_hex(path: Path, start: int, size: int) -> str:
         stream.seek(start)
         padding = stream.read(size)
     return padding.hex()
-
-
-def _read_tail_padding_hex(path: Path, data_end: int, tail_padding_size: int) -> str:
-    if tail_padding_size <= 0:
-        return ""
-    return _read_padding_hex(path, data_end, tail_padding_size)
 
 
 def _is_valid_date_parts(year: int, month: int, day: int) -> bool:
