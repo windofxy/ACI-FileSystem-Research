@@ -12,6 +12,7 @@ from .ace_table_parser import (
     ACETableRow,
     ACETableColumn,
     LVSTColumnType,
+    encode_packed_time,
     infer_ace_table_stringish_display_mode,
 )
 
@@ -98,7 +99,7 @@ def export_edited_ace_table(
         column = column_by_hash.get(hash_id)
         if row is None or column is None:
             continue
-        payload = _encode_cell_payload(column, row, value, display_mode)
+        payload = _encode_cell_payload(column, row, value, display_mode, container.packed_time)
         offset = _cell_payload_offset(column, row_index)
         data[offset : offset + len(payload)] = payload
 
@@ -146,7 +147,7 @@ def validate_ace_table_edits(
             continue
 
         try:
-            _encode_cell_payload(column, row, value, display_mode)
+            _encode_cell_payload(column, row, value, display_mode, container.packed_time)
         except Exception as exc:
             items.append(
                 ACETableEditValidationItem(
@@ -227,6 +228,7 @@ def _encode_cell_payload(
     row: ACETableRow,
     value: str,
     display_mode: str,
+    packed_time: bool,
 ) -> bytes:
     payload_size = column.element_size * column.element_count
 
@@ -251,7 +253,8 @@ def _encode_cell_payload(
         return parsed.to_bytes(4, "big", signed=False)
 
     if column.column_type == LVSTColumnType.TIME and column.element_size == 4 and column.element_count == 1:
-        parsed = _parse_time_value(value)
+        text = value.strip()
+        parsed = encode_packed_time(text) if packed_time and ':' in text else _parse_time_value(text)
         return parsed.to_bytes(4, "big", signed=False)
 
     if column.column_type in {LVSTColumnType.STRING, LVSTColumnType.BUFFER}:

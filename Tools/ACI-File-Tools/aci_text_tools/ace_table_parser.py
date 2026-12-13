@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, time, timedelta
 import json
 from pathlib import Path
 import struct
@@ -73,6 +73,7 @@ class ACETableContainer:
     header: ACETableHeader
     columns: list[ACETableColumn]
     rows: list[ACETableRow]
+    packed_time: bool = False
 
     @property
     def row_count(self) -> int:
@@ -393,6 +394,22 @@ def _decode_time(value: int) -> str:
     return str(timedelta(seconds=value))
 
 
+def decode_packed_time(value: int) -> str:
+    hours, rest = divmod(value, 10000)
+    minutes, seconds = divmod(rest, 100)
+    try:
+        return time(hours, minutes, seconds).isoformat()
+    except ValueError:
+        return f'Raw 0x{value:08X}'
+
+
+def encode_packed_time(value: str) -> int:
+    parsed = time.fromisoformat(value)
+    if value != parsed.isoformat() or parsed.tzinfo is not None or parsed.microsecond:
+        raise ValueError('Enter times as HH:MM:SS.')
+    return parsed.hour * 10000 + parsed.minute * 100 + parsed.second
+
+
 def _read_cell_bytes(data: bytes, column: ACETableColumn, row_index: int) -> bytes:
     if column.row_count <= 0:
         return b""
@@ -408,7 +425,7 @@ def _read_cell_bytes(data: bytes, column: ACETableColumn, row_index: int) -> byt
     return data[payload_offset : payload_offset + payload_size]
 
 
-def _read_cell_value(data: bytes, column: ACETableColumn, row_index: int) -> object | None:
+def _read_cell_value(data: bytes, column: ACETableColumn, row_index: int, packed_time: bool) -> object | None:
     raw = _read_cell_bytes(data, column, row_index)
     if not raw:
         return None
@@ -432,13 +449,18 @@ def _read_cell_value(data: bytes, column: ACETableColumn, row_index: int) -> obj
     if column.column_type == LVSTColumnType.DATE and column.element_size == 4 and column.element_count == 1:
         return _decode_date(int.from_bytes(raw, "big", signed=False))
     if column.column_type == LVSTColumnType.TIME and column.element_size == 4 and column.element_count == 1:
-        return _decode_time(int.from_bytes(raw, "big", signed=False))
+        value = int.from_bytes(raw, "big", signed=False)
+        return decode_packed_time(value) if packed_time else _decode_time(value)
     return raw.hex()
 
 
-def parse_ace_table(path: str | Path) -> ACETableContainer:
+def parse_ace_table(path: str | Path, *, packed_time: bool = False) -> ACETableContainer:
     source_path = Path(path)
-    data = source_path.read_bytes()
+    return parse_ace_table_bytes(source_path.read_bytes(), source_path, packed_time=packed_time)
+
+
+def parse_ace_table_bytes(data: bytes, source_path: str | Path, *, packed_time: bool = False) -> ACETableContainer:
+    source_path = Path(source_path)
     if len(data) < LVST_HEADER_SIZE:
         raise ValueError(f"{source_path.name} is too small to be a valid ACETable file.")
 
@@ -496,7 +518,7 @@ def parse_ace_table(path: str | Path) -> ACETableContainer:
         for column in columns:
             raw = _read_cell_bytes(data, column, row_index)
             raw_values[column.hash_id] = raw
-            values[column.hash_id] = _read_cell_value(data, column, row_index)
+            values[column.hash_id] = _read_cell_value(data, column, row_index, packed_time)
         rows.append(ACETableRow(index=row_index, values=values, raw_values=raw_values))
 
     return ACETableContainer(
@@ -504,4 +526,5 @@ def parse_ace_table(path: str | Path) -> ACETableContainer:
         header=header,
         columns=columns,
         rows=rows,
+        packed_time=packed_time,
     )

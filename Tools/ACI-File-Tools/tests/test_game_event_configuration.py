@@ -1,0 +1,78 @@
+from pathlib import Path
+from struct import pack
+from tempfile import TemporaryDirectory
+import unittest
+
+from aci_game_event_tools.event_edits import export_events, row_key
+from aci_game_event_tools.event_parser import load_events
+from aci_game_event_tools.event_time import parse_window
+from aci_text_tools.ace_table_builder import export_edited_ace_table
+from aci_text_tools.ace_table_parser import LVSTColumnType, parse_ace_table
+
+
+def lvst(columns):
+    offset = 0x18 + 8 * len(columns)
+    hashes, offsets, blocks = [], [], []
+    for hash_id, column_type, values in columns:
+        data = pack('>4BI', column_type, 4, 1, 0, len(values))
+        data += b''.join(pack('>I', value) for value in values)
+        hashes.append(pack('>I', hash_id))
+        offsets.append(pack('>I', offset))
+        blocks.append(data)
+        offset += len(data)
+    header = pack('>4s4I', b'LVST', 0, 0, 0, 4 * len(columns))
+    return header + b''.join(hashes) + pack('>I', 4 * len(columns)) + b''.join(offsets + blocks)
+
+
+class GameEventConfigurationTest(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.base = Path(directory.name)
+        self.source = self.base / 'Unpack' / 'NPWR04428_00-1' / '0x761b5e0d' / '0.lvst'
+        self.source.parent.mkdir(parents=True)
+        self.data = lvst([
+            (0xFAE44CAC, LVSTColumnType.INT, [12, 13]),
+            (0x72B5C53E, LVSTColumnType.DATE, [20261214, 20261101]),
+            (0xC3649538, LVSTColumnType.TIME, [80000, 75959]),
+            (0xEC64C9A0, LVSTColumnType.DATE, [20261216, 20261103]),
+            (0x5DB599A6, LVSTColumnType.TIME, [235959, 0]),
+            (0x66A9F6E3, LVSTColumnType.HASH, [1, 2]),
+            (0xED3F9249, LVSTColumnType.INT, [150, 151, 152, 153]),
+            (0x597E3E2F, LVSTColumnType.INT, [12, 12, 13, 14]),
+            (0xA11C8F88, LVSTColumnType.INT, [99, 100, 101, 102]),
+        ])
+        self.source.write_bytes(self.data)
+
+    def test_physical_column_groups_and_links(self):
+        dataset = load_events(self.base / 'Unpack')
+        first, second = dataset.rows['Drop schedules']
+        self.assertEqual(first.window.start, '2026-12-14 08:00:00')
+        self.assertEqual(second.window.end, '2026-11-03 00:00:00')
+        self.assertEqual(len(dataset.rows['Drop rewards']), 4)
+        self.assertEqual([row.record_id for row in dataset.links(first, 'Drop rewards')], [150, 151])
+
+    def test_event_edit_changes_only_the_target_cell(self):
+        dataset = load_events(self.base / 'Unpack')
+        row = dataset.rows['Drop schedules'][0]
+        edit = parse_window(('2026-12-14', '09:12:03', '2026-12-16', '23:59:59'), row.window)
+        exported, = export_events(dataset, {row_key(row): edit}, self.base / 'export', set(), lambda *_: None)
+        output = exported.read_bytes()
+        column = next(column for column in parse_ace_table(exported).columns if column.hash_id == 0xC3649538)
+        offset = column.data_offset + 8
+        self.assertEqual(output[:offset], self.data[:offset])
+        self.assertEqual(output[offset:offset + 4], pack('>I', 91203))
+        self.assertEqual(output[offset + 4:], self.data[offset + 4:])
+        self.assertEqual(self.source.read_bytes(), self.data)
+        self.source.write_bytes(self.data + b'\x00')
+        with self.assertRaisesRegex(ValueError, 'changed after loading'):
+            export_events(dataset, {row_key(row): edit}, self.base / 'stale', set(), lambda *_: None)
+
+    def test_acetable_editor_uses_the_selected_time_encoding(self):
+        generic = parse_ace_table(self.source)
+        packed = parse_ace_table(self.source, packed_time=True)
+        field = 0xC3649538
+        self.assertEqual(generic.rows[0].values[field], '22:13:20')
+        self.assertEqual(packed.rows[0].values[field], '08:00:00')
+        exported = export_edited_ace_table(packed, {(0, field): '08:12:01'}, 'auto', self.base / 'edited.lvst')
+        self.assertEqual(parse_ace_table(exported, packed_time=True).rows[0].values[field], '08:12:01')

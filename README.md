@@ -22,4 +22,6 @@ For PAC and TSS rebuilds, keep the exported `*.metadata.json` files alongside th
 
 **Text** includes ACT viewing, JSON and ParaTranz conversion, batch translation with UTF-16BE charset exports, and ACETable viewing, editing and LVST export.
 
+**Game Events** reads unpacked TSS folders and compares schedules, ranking rules, challenges, drop rewards and reward catalogs. Edit a schedule window and export modified LVST files with their relative layout. The event inspector can open any source table in ACETable View. [Game event configuration](Docs/Game_Event_Configuration.md)
+
 Import an existing `uifont_creation_config.json` from UIFont Create or `ace_text_translation_config.json` from ACEText Translate. The app saves local copies in `Tools/ACI-File-Tools/config`. These configs can contain absolute paths to fonts, templates and translations, so Git ignores them.

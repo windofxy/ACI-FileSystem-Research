@@ -7,6 +7,7 @@ from app.diff_page import DiffPage
 from app.explorer import ExplorerPage
 from app.font_create import UIFontCreatePage
 from app.font_view import UIFontViewPage
+from app.game_event_page import GameEventPage
 from app.packer import PackerPage
 from app.text_pages import ACETablePage, ACETextPage
 from app.theme import APP_STYLE
@@ -28,6 +29,7 @@ TOOLS = {
     'ACEText Translate': ('translate', 'Apply ParaTranz translations to multiple ACTs and export UTF-16BE charsets.'),
     'ACETable View': ('table_rows', 'Inspect LVST rows and columns and export JSON.'),
     'ACETable Edit': ('edit_note', 'Edit LVST cells, validate their encoding and export a rebuilt table.'),
+    'Game Events': ('event_available', 'Compare TSS event configuration and edit activity windows.'),
 }
 
 
@@ -39,14 +41,20 @@ def index() -> None:
     nav_buttons = {}
     selected = None
     table_editor = None
+    table_viewer = None
 
-    async def open_table_editor(path: Path) -> None:
+    async def open_table_editor(path: Path, *, packed_time: bool = False) -> None:
         switch('ACETable Edit')
         assert table_editor is not None
-        await table_editor.open_file(path)
+        await table_editor.open_file(path, packed_time=packed_time)
+
+    async def open_table_viewer(path: Path) -> None:
+        switch('ACETable View')
+        assert table_viewer is not None
+        await table_viewer.open_file(path, packed_time=True)
 
     def switch(name: str) -> None:
-        nonlocal selected, table_editor
+        nonlocal selected, table_editor, table_viewer
         if name == selected:
             return
         if selected is not None:
@@ -73,9 +81,11 @@ def index() -> None:
                 elif name == 'ACEText Translate':
                     TranslationPage(tasks)
                 elif name == 'ACETable View':
-                    ACETablePage(tasks, edit=False, open_editor=open_table_editor)
-                else:
+                    table_viewer = ACETablePage(tasks, edit=False, open_editor=open_table_editor)
+                elif name == 'ACETable Edit':
                     table_editor = ACETablePage(tasks, edit=True)
+                elif name == 'Game Events':
+                    GameEventPage(tasks, open_table_viewer)
             views[name] = view
         views[name].set_visibility(True)
         nav_buttons[name].classes(add='active').props('aria-current=page')
@@ -90,6 +100,7 @@ def index() -> None:
             ('Explore', ('PAC Explorer', 'TSS Explorer', 'FHM Explorer')),
             ('Pack', ('PAC Packer', 'TSS Packer', 'FHM Packer')),
             ('Compare', ('PAC Diff',)),
+            ('Events', ('Game Events',)),
             ('Fonts', ('UIFont View', 'UIFont Create')),
             ('Text', ('ACEText View', 'ACEText Translate', 'ACETable View', 'ACETable Edit')),
         ):

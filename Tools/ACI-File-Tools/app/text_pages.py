@@ -261,7 +261,7 @@ class ACETablePage:
 
                     async def edit_file() -> None:
                         if self.container is not None:
-                            await open_editor(Path(self.container.source_file))
+                            await open_editor(Path(self.container.source_file), packed_time=self.container.packed_time)
 
                     ui.button('Open in editor', on_click=edit_file).props('outline')
                 self.mode = ui.select(
@@ -279,14 +279,16 @@ class ACETablePage:
 
     async def load(self) -> None:
         try:
-            await self.open_file(local_path(self.path.value))
+            path = local_path(self.path.value)
+            packed_time = bool(self.container and self.container.packed_time and Path(self.container.source_file) == path)
+            await self.open_file(path, packed_time=packed_time)
         except ValueError as error:
             show_error('Open ACETable', str(error))
 
-    async def open_file(self, path: Path) -> None:
+    async def open_file(self, path: Path, *, packed_time: bool = False) -> None:
         if self.edits and not await confirm('Load another table?', 'The current table has unsaved edits.', 'Load table'):
             return
-        container = await self.tasks.run('Opening ACETable', lambda _: parse_ace_table(path))
+        container = await self.tasks.run('Opening ACETable', lambda _: parse_ace_table(path, packed_time=packed_time))
         if container is not None:
             self.path.set_value(str(path))
             self.container = container
@@ -388,6 +390,8 @@ class ACETablePage:
         container = self.container
         if container is not None:
             suffix = f' · {len(self.edits):,} edited cells' if self.edit else ''
+            if container.packed_time:
+                suffix += ' · Event time (HHMMSS)'
             self.status.set_text(f'{container.source_file} · {container.row_count:,} rows · {len(container.columns)} columns{suffix}')
 
     def clear_row(self) -> None:

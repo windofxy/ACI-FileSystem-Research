@@ -63,6 +63,8 @@ APP_STYLE = """
 .metadata-section { border-top: 1px solid var(--line); }
 .metadata-section .q-item { padding-inline: 0; }
 .diff-values td { white-space: normal; overflow-wrap: anywhere; }
+.event-list tbody td:nth-child(2) { white-space: nowrap; }
+.event-links tbody td { white-space: normal; overflow-wrap: anywhere; }
 .text-value {
     display: grid; gap: 4px; width: 100%; padding: 9px 0;
     border-top: 1px solid var(--line); overflow-wrap: anywhere;
