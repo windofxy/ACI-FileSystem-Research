@@ -42,21 +42,25 @@
 
 ### 启动阶段追加槽 15
 
-对 `NPUB31347` 02.11，PAC/TSS Packer 可随 `NPWR04428_00-15.tss` 输出单独的 `NPWR04428_00-15.rpcs3.patch.yml`。将 TSS 放入 `portable/tss`，把 YAML 拖入 RPCS3 的补丁管理器并导入，然后启用 **ACI File Tools - Load TSS slot 15 after the regional menu slot**。[RPCS3 补丁导入实现](https://github.com/RPCS3/rpcs3/blob/master/rpcs3/rpcs3qt/patch_manager_dialog.cpp#L916)
+对 `NPUB31347` 02.11，在 PAC/TSS Packer 勾选 **Load slot 15 in the main phase (RPCS3 patch, NPUB31347 02.11)**，即可随 `NPWR04428_00-15.tss` 生成 `NPWR04428_00-15.rpcs3.patch.yml`。将 TSS 放入 `portable/tss`，在 RPCS3 补丁管理器导入 YAML，启用 **ACI File Tools - Load TSS slot 15 during the main startup phase**，并关闭旧的 **ACI File Tools - Load TSS slot 15 after the regional menu slot**。已有的槽 `15` 包可直接配合新版补丁使用。[RPCS3 补丁导入实现](https://github.com/RPCS3/rpcs3/blob/master/rpcs3/rpcs3qt/patch_manager_dialog.cpp#L916)
 
-补丁以 PPU 哈希 `PPU-11c753d6e0dd75f571e961e4f9f6c6500b57e74a` 匹配版本。它保留 `StartLoadMenuTss` 的检查与参数，在 `0xB8394` 提交菜单请求前将掩码与 `0x8000` 做按位或。原版 `DATA99.PAC` 和 `0–14` 号 TSS 可继续使用。
+补丁以 PPU 哈希 `PPU-11c753d6e0dd75f571e961e4f9f6c6500b57e74a` 匹配版本。`StartLoadTss` 的 `0xB94BC` 读取区域主包掩码，补丁把 `0xB94C0` 的 `ori r4, r4, 1` 改为 `ori r4, r4, 0x8001`，因此主包请求同时包含槽 `0`、区域主槽和槽 `15`。`StartLoadMenuTss` 仍使用原版区域菜单掩码。部署时可继续使用原版 `DATA99.PAC` 和槽 `0–14` 的 TSS。
 
-在隔离的 RPCS3 `0.0.42-2893b42a` 副本中，验证程序在模拟 PSN 环境下调用原版 `StartLoadTss` 和 `StartLoadMenuTss`，由原版异步调度器处理请求。每轮只在隔离副本的 `DATA99.PAC` 中设置待测索引，结束后恢复原字节。所有原版 TSS 均使用逐字节相同的副本。槽 `15` 使用打包器生成的小型测试包。
+在隔离的 RPCS3 `0.0.42-2893b42a` 副本中，验证程序使用模拟 PSN 和 `Debug Console Mode`，依次调用游戏的 `StartLoadTss` 和 `StartLoadMenuTss`，等待主包请求完成后才提交菜单请求。测试使用用户的 132,717,169 字节紧凑差分包及槽 `0–14` 的原版副本。测试结束后，隔离 `DATA99.PAC` 恢复为原始字节。
 
-| 区域索引 | 菜单请求掩码 | 完整读取与成功挂载顺序 |
-| --- | --- | --- |
-| `0` | `0x8040` | `0 → 5 → 6 → 15` |
-| `1` | `0x8004` | `0 → 1 → 2 → 15` |
-| `2` | `0x8400` | `0 → 9 → 10 → 15` |
-| `3` | `0x8004` | `0 → 1 → 2 → 15` |
-| `4` | `0x8004` | `0 → 1 → 2 → 15` |
+| 区域索引 | 主包请求掩码 | 菜单请求掩码 | 完整读取与成功挂载顺序 |
+| --- | --- | --- | --- |
+| `0` 北美 | `0x8021` | `0x0040` | `0 → 5 → 15 → 6` |
+| `1` 英国 | `0x8003` | `0x0004` | `0 → 1 → 15 → 2` |
+| `2` 欧洲 | `0x8201` | `0x0400` | `0 → 9 → 15 → 10` |
+| `3` 日本 | `0x8003` | `0x0004` | `0 → 1 → 15 → 2` |
+| `4` 亚洲 | `0x8003` | `0x0004` | `0 → 1 → 15 → 2` |
 
-五组实测的挂载返回值均为 `0`，原版根查找函数 `sub_7A6124` 查到测试根的来源槽为 `15`。禁用补丁的区域 `0` 对照组只挂载 `0 → 5 → 6`。
+五组的挂载返回值均为 `0`。来自 `DATA01.PAC` 和 `DATA94.PAC` 的 14 个同哈希候选注册后，游戏的 `sub_7A6124` 对这 14 个根的查找均选中槽 `15`。
+
+用原版 `EBOOT.elf` 在隔离副本启动时，RPCS3 的 `Applied patch` 日志确认应用了新版 YAML 的一条指令。该次启动未到达 TSS 请求，表中的挂载与资源覆盖结果来自上述验证程序。
+
+原版菜单 Lua 在 `UI.IsEndLoadTss` 完成且 `UI.IsLoadTssSucceed` 成功后调用 `UI.StartResourceLoadTss`，稍后才调用 `UI.StartLoadMenuTss`。新版补丁让这两步之间发出的根查找也能选中槽 `15`。首个 TSS 请求发出前，游戏已经打开 `DATA94.PAC`，具体画面的资源读取时间仍需在游戏中逐项确认。
 
 ### 紧凑差分 TSS
 
@@ -66,11 +70,11 @@
 
 用 `output/DATA94_Modified` 作为源、以原版游戏 PAC 和槽 `0–14` 为参考，重建的 `NPWR04428_00-15.tss` 保留了 554 个根中的 14 个。包体从 597,512,192 字节降至 132,717,169 字节。逐根解压比对确认这 14 个根的内容和日期均与原先的槽 `15` 包一致。
 
-在同一隔离 RPCS3 副本中，模拟 PSN 下逐一测试索引 `0–4`。五组都在原地区菜单槽之后完整读取 132,717,169 字节，槽 `15` 挂载均返回 `0`。来自 `DATA01.PAC` 和 `DATA94.PAC` 的 14 个同哈希原版候选全部注册后，再次调用游戏原版 `sub_7A6124`，五组的 14 项查找均选中槽 `15`。
+主包阶段补丁的五组隔离测试均使用这份差分包。它包含 14 个变更根，其中没有活动配置、掉落或活动 ACT 对应的根。
 
 ### RPCS3 正常启动时的内存需求
 
-Operation Eternal Liberation 的正常启动日志确认补丁已生效，区域 `0` 按 `0 → 5 → 6 → 15` 请求。槽 `15` 的长度探测返回 132,717,169 字节。随后游戏申请 `0x7EA0000` 字节（126.63 MiB）的整包缓冲，当时只剩 `0x49D4000` 字节（73.83 MiB），分配返回 `CELL_ENOMEM`。后续读取调用的缓冲地址为 `0`，因此本地 TSS 的 `Serving` 日志只能证明找到了文件。`target/DATA15.PAC` 的 `CELL_ENOENT` 来自另一条 PAC 文件探测，后续仍会请求槽 `15`。[RPCS3 内存分配实现](https://github.com/RPCS3/rpcs3/blob/2893b42a/rpcs3/Emu/Cell/lv2/sys_memory.cpp#L130-L147)
+旧版菜单阶段补丁的正常启动日志记录了区域 `0` 按 `0 → 5 → 6 → 15` 请求。槽 `15` 的长度探测返回 132,717,169 字节。随后游戏申请 `0x7EA0000` 字节（126.63 MiB）的整包缓冲，当时只剩 `0x49D4000` 字节（73.83 MiB），分配返回 `CELL_ENOMEM`。后续读取调用的缓冲地址为 `0`，因此本地 TSS 的 `Serving` 日志只能证明找到了文件。`target/DATA15.PAC` 的 `CELL_ENOENT` 来自另一条 PAC 文件探测，后续仍会请求槽 `15`。[RPCS3 内存分配实现](https://github.com/RPCS3/rpcs3/blob/2893b42a/rpcs3/Emu/Cell/lv2/sys_memory.cpp#L130-L147)
 
 在 RPCS3 的 `NPUB31347` 游戏专用配置 `portable/config/custom_configs/config_NPUB31347.yml` 中，将 `Core` 下的 `Debug Console Mode` 设为 `true` 后重启游戏。隔离副本上的同版本验证中，单独启用此项将游戏报告的用户内存从 213 MiB 提高至 405 MiB。区域 `0–4` 均完整读取并挂载了同一个槽 `15` 差分包，各组的 14 个变更根均覆盖了各自的原版候选。单独启用 `DECR memory layout` 的对照测试仍报告 213 MiB。[RPCS3 配置定义](https://github.com/RPCS3/rpcs3/blob/2893b42a/rpcs3/Emu/system_config.h#L68-L74)
 
