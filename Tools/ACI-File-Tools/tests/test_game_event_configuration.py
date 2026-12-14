@@ -1,13 +1,17 @@
+import json
 from pathlib import Path
 from struct import pack
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from aci_game_event_tools.event_edits import export_events, row_key
 from aci_game_event_tools.event_parser import load_events
 from aci_game_event_tools.event_time import parse_window
 from aci_text_tools.ace_table_builder import export_edited_ace_table
 from aci_text_tools.ace_table_parser import LVSTColumnType, parse_ace_table
+from aci_text_tools.ace_text_parser import ACETextEntry
 
 
 def lvst(columns):
@@ -22,6 +26,12 @@ def lvst(columns):
         offset += len(data)
     header = pack('>4s4I', b'LVST', 0, 0, 0, 4 * len(columns))
     return header + b''.join(hashes) + pack('>I', 4 * len(columns)) + b''.join(offsets + blocks)
+
+
+def root_metadata(folder, hash_id, date, *, deleted=False):
+    folder.mkdir(parents=True, exist_ok=True)
+    sidecar = folder / f'0x{hash_id:08x}.metadata.json'
+    sidecar.write_text(json.dumps({'FHMHeader': {'HashID': hash_id, 'DateRaw': date, 'IsDeleted': deleted}}), encoding='utf-8')
 
 
 class GameEventConfigurationTest(unittest.TestCase):
@@ -51,6 +61,76 @@ class GameEventConfigurationTest(unittest.TestCase):
         self.assertEqual(second.window.end, '2026-11-03 00:00:00')
         self.assertEqual(len(dataset.rows['Drop rewards']), 4)
         self.assertEqual([row.record_id for row in dataset.links(first, 'Drop rewards')], [150, 151])
+
+    def test_runtime_chooses_a_whole_root_from_the_selected_slots(self):
+        unpack = self.base / 'Unpack'
+        drop, info = 0x761B5E0D, 0x3F20632F
+        early = self.source.parents[1]
+        late = unpack / 'NPWR04428_00-2'
+        unselected = unpack / 'NPWR04428_00-13'
+        for package, date in ((early, 20), (late, 19), (unselected, 21)):
+            root_metadata(package, drop, date)
+        root_metadata(early, info, 10)
+        # A winning root can contain no recognized activity tables.
+        (late / '0x761b5e0d').mkdir()
+        (unselected / '0x761b5e0d').mkdir()
+        raw = load_events(unpack)
+        self.assertEqual(len(raw.rows['Drop schedules']), 2)
+        branch = raw.runtime_view('regions_1_3_4')
+        self.assertEqual(branch.slots, (0, 1, 2))
+        self.assertEqual(branch.missing_slots, (0,))
+        self.assertEqual(branch.roots[drop].package, early.name)
+        self.assertEqual([row.record_id for row in branch.rows['Drop schedules']], [12, 13])
+        self.assertEqual([row.record_id for row in branch.links(branch.rows['Drop schedules'][0], 'Drop rewards')], [150, 151])
+        self.assertEqual(raw.runtime_view('region_0').rows['Drop schedules'], [])
+        all_slots = raw.runtime_view('full_scan')
+        self.assertEqual(all_slots.roots[drop].package, unselected.name)
+        self.assertEqual(all_slots.roots[info].package, early.name)
+        self.assertEqual(all_slots.rows['Drop schedules'], [])
+        self.assertEqual(all_slots.rows['Drop rewards'], [])
+
+        root_metadata(late, drop, 20)
+        tied = load_events(unpack).runtime_view('regions_1_3_4')
+        self.assertEqual(tied.roots[drop].package, late.name)
+        self.assertEqual(tied.rows['Drop schedules'], [])
+
+    def test_winning_tombstone_masks_earlier_rows_and_missing_metadata_is_reported(self):
+        unpack = self.base / 'Unpack'
+        drop = 0x761B5E0D
+        late = unpack / 'NPWR04428_00-2'
+        root_metadata(late, drop, 20, deleted=True)
+        partial = load_events(unpack).runtime_view('regions_1_3_4')
+        self.assertEqual(partial.unresolved, {drop})
+        self.assertEqual(partial.rows['Drop schedules'], [])
+
+        root_metadata(self.source.parents[1], drop, 20)
+        resolved = load_events(unpack).runtime_view('regions_1_3_4')
+        self.assertFalse(resolved.unresolved)
+        self.assertTrue(resolved.roots[drop].deleted)
+        self.assertEqual(resolved.roots[drop].package, late.name)
+        self.assertEqual(resolved.rows['Drop schedules'], [])
+
+    def test_runtime_text_follows_the_winning_act_root(self):
+        unpack = self.base / 'Unpack'
+        data_package = self.source.parents[1]
+        act_package = unpack / 'NPWR04428_00-2'
+        act_hash = 0x58CF00C0
+        for package in (data_package, act_package):
+            root_metadata(package, act_hash, 20)
+            path = package / '0x58cf00c0' / 'test.act'
+            path.parent.mkdir()
+            path.touch()
+
+        def read_act(path):
+            label = path.parents[1].name
+            return SimpleNamespace(entries=[ACETextEntry(1, 'DropTitle', 0, 0, '', 0, [], {'US': label}, {})])
+
+        with patch('aci_game_event_tools.event_parser.parse_ace_text', side_effect=read_act):
+            dataset = load_events(unpack)
+        self.assertEqual(dataset.rows['Drop schedules'][0].title.us, data_package.name)
+        runtime = dataset.runtime_view('regions_1_3_4')
+        self.assertEqual(runtime.rows['Drop schedules'][0].package, data_package.name)
+        self.assertEqual(runtime.rows['Drop schedules'][0].title.us, act_package.name)
 
     def test_event_edit_changes_only_the_target_cell(self):
         dataset = load_events(self.base / 'Unpack')

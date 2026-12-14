@@ -5,8 +5,9 @@ from pathlib import Path
 from nicegui import ui
 
 from aci_game_event_tools.event_edits import EventRowKey, export_events, export_targets, row_key
-from aci_game_event_tools.event_parser import EVENT_KINDS, EventDataset, EventRow, hash_text, load_events, package_number
+from aci_game_event_tools.event_parser import EVENT_KINDS, EventDataset, EventRow, RuntimeEvents, hash_text, load_events
 from aci_game_event_tools.event_time import EventWindow, parse_window
+from aci_game_event_tools.tss_runtime import TSS_PROFILES, package_number
 from app.ui_common import OUTPUT_DIR, EntryTable, Tasks, columns, confirm, key_values, local_path, path_field, pick_path, show_error
 
 
@@ -15,6 +16,7 @@ class GameEventPage:
         self.tasks = tasks
         self.open_table = open_table
         self.dataset: EventDataset | None = None
+        self.runtime: RuntimeEvents | None = None
         self.groups: list[list[EventRow]] = []
         self.selection: int | None = None
         self.edits: dict[EventRowKey, EventWindow] = {}
@@ -49,9 +51,15 @@ class GameEventPage:
                 with ui.row().classes('w-full items-center gap-2'):
                     self.packages = ui.select({'': 'All packages'}, label='Package', value='', on_change=self.refresh).props('outlined dense').classes('grow min-w-40')
                     self.mode = ui.select(
-                        {'content': 'Group matching fields', 'latest': 'Highest package number per ID', 'raw': 'Raw rows'},
-                        label='Comparison', value='content', on_change=self.refresh,
+                        {'content': 'Group matching fields', 'runtime': 'Runtime TSS roots', 'raw': 'Raw rows'},
+                        label='View', value='content', on_change=self.refresh,
                     ).props('outlined dense').classes('grow min-w-40')
+                    self.profile = ui.select(
+                        {'region_0': 'Region 0 · 0 → 5 → 6', 'regions_1_3_4': 'Regions 1 / 3 / 4 · 0 → 1 → 2',
+                         'region_2': 'Region 2 · 0 → 9 → 10', 'full_scan': 'Full-slot path · 0 → 15'},
+                        label='TSS load profile', value='region_0', on_change=self.refresh,
+                    ).props('outlined dense').classes('grow min-w-40')
+                self.runtime_status = ui.label('').classes('muted break-words')
                 self.query = ui.input('Search ID, title or source', on_change=self.refresh).props('outlined dense debounce=160').classes('w-full')
                 self.table = EntryTable(
                     (('id_label', 'ID'), ('title', 'Title / record'), ('start', 'Start'), ('end', 'End'), ('source', 'Source')),
@@ -62,6 +70,8 @@ class GameEventPage:
                 ui.label('Record details').classes('panel-title')
                 self.details = ui.column().classes('w-full gap-3')
         self.update_edits()
+        self.profile.set_visibility(False)
+        self.runtime_status.set_visibility(False)
         self.warnings_button.disable()
         self.select(None)
 
@@ -91,6 +101,11 @@ class GameEventPage:
         self.edits.clear()
         self.selection = None
         self.packages.set_options({'': 'All packages', **{name: name for name in dataset.packages}}, value='')
+        available = {package_number(name) for name in dataset.roots_by_package}
+        regional_profiles = [name for name in TSS_PROFILES if name != 'full_scan']
+        matches = {name: len(available.intersection(TSS_PROFILES[name][1:])) for name in regional_profiles}
+        profile = max(matches, key=matches.__getitem__)
+        self.profile.set_value('full_scan' if available - {0} and not matches[profile] else profile)
         self.warnings_button.set_enabled(bool(dataset.warnings))
         self.status.set_text(
             f'{len(dataset.packages):,} packages · {len(dataset.rows["Schedules"]):,} schedule rows · '
@@ -119,27 +134,34 @@ class GameEventPage:
                 item = next((value for name, _, value in row.values if name == 'Item ID'), None)
                 return f'{row.schema.group} reward · item {item}' if item is not None else f'{row.schema.group} reward'
             return row.title_label
-        rules = self.dataset.links(row, 'Ranking rules')
+        rules = self.links(row, 'Ranking rules')
         proxies = {rule.title.display for rule in rules if rule.title.display}
         return f'{next(iter(proxies))} (rule menu)' if len(proxies) == 1 else row.title_label
 
     def refresh(self) -> None:
+        runtime_requested = self.mode.value == 'runtime'
+        self.profile.set_visibility(runtime_requested)
+        self.packages.set_visibility(not runtime_requested)
+        self.runtime_status.set_visibility(runtime_requested)
         dataset = self.dataset
         if dataset is None:
             return
         selected = self.selected_rows()
         key = row_key(selected[0]) if selected else None
-        rows = [row for row in dataset.rows[self.kind] if not self.packages.value or row.package == self.packages.value]
-        if self.mode.value == 'latest':
-            highest = {}
-            for row in rows:
-                highest[row.logical_key] = max(highest.get(row.logical_key, -1), package_number(row.package))
-            rows = [row for row in rows if package_number(row.package) == highest[row.logical_key]]
+        self.runtime = dataset.runtime_view(self.profile.value) if runtime_requested and dataset.roots_by_package else None
+        if self.runtime is not None:
+            rows = self.runtime.rows[self.kind]
+            self.show_runtime_status(self.runtime)
+        elif runtime_requested:
+            rows = []
+            self.runtime_status.set_text('Runtime view requires unpacked folders named NPWR04428_00-<slot>.')
+        else:
+            rows = [row for row in dataset.rows[self.kind] if not self.packages.value or row.package == self.packages.value]
 
         query = self.query.value.strip().casefold()
         groups = {}
         for row in rows:
-            content = row_key(row) if self.mode.value == 'raw' else (row.content_key, self.window(row))
+            content = (row.content_key, self.window(row)) if self.mode.value == 'content' else row_key(row)
             groups.setdefault(content, []).append(row)
         self.groups = [
             sorted(group, key=lambda row: (-package_number(row.package), row.relative.as_posix(), row.index))
@@ -168,6 +190,25 @@ class GameEventPage:
             selected_index = 0
         self.table.replace(display_rows, selected_index)
         self.select(selected_index)
+
+    def show_runtime_status(self, runtime: RuntimeEvents) -> None:
+        labels = []
+        for name, hash_id in (('Info', 0x3F20632F), ('Drop', 0x761B5E0D), ('ACT', 0x58CF00C0)):
+            root = runtime.roots.get(hash_id)
+            if hash_id in runtime.unresolved:
+                status = 'missing or invalid FHM metadata'
+            elif root is None:
+                status = 'unavailable'
+            else:
+                status = f'#{package_number(root.package)}' + (' (deleted)' if root.deleted else '')
+            labels.append(f'{name} {status}')
+        if runtime.missing_slots:
+            slots = ', '.join(str(slot) for slot in runtime.missing_slots)
+            labels.append(f'Incomplete input · missing slot(s) {slots}')
+        self.runtime_status.set_text(' · '.join(labels))
+
+    def links(self, row: EventRow, kind: str, target: int | None = None) -> list[EventRow]:
+        return (self.runtime or self.dataset).links(row, kind, target)
 
     def matches(self, row: EventRow, query: str) -> bool:
         candidates = [str(row.record_id), str(row.parent_id) if row.parent_id is not None else '', self.title(row), row.source_label]
@@ -239,25 +280,24 @@ class GameEventPage:
             self.show_links(row, window)
 
     def show_links(self, row: EventRow, window: EventWindow | None) -> None:
-        dataset = self.dataset
         if row.schema.kind == 'Schedules':
-            rules = dataset.links(row, 'Ranking rules')
-            challenges = dataset.links(row, 'Challenges')
+            rules = self.links(row, 'Ranking rules')
+            challenges = self.links(row, 'Challenges')
             with ui.expansion(f'Ranking rules ({len(rules)})').classes('w-full'):
-                self.link_table(rules, lambda _: 'Same package and ID')
+                self.link_table(rules, lambda _: 'Same root and ID' if self.runtime else 'Same package and ID')
             with ui.expansion(f'Challenges ({len(challenges)})', value=bool(challenges)).classes('w-full'):
                 def relation(challenge):
                     other = self.window(challenge)
                     return window.compare(other) if window is not None and other is not None else 'Incomplete window'
                 self.link_table(challenges, relation)
         elif row.schema.kind == 'Drop schedules':
-            rewards = [reward for reward in dataset.links(row, 'Drop rewards') if reward.source == row.source]
+            rewards = [reward for reward in self.links(row, 'Drop rewards') if reward.source == row.source]
             with ui.expansion(f'Candidate rewards ({len(rewards)})', value=bool(rewards)).classes('w-full'):
                 self.link_table(rewards, lambda _: 'Same file and drop ID')
         elif row.schema.kind in ('Challenges', 'Ranking rules', 'Drop rewards'):
             linked_kind = 'Drop schedules' if row.schema.kind == 'Drop rewards' else 'Schedules'
             parent_id = row.parent_id if row.parent_id is not None else row.record_id
-            parents = dataset.links(row, linked_kind, parent_id)
+            parents = self.links(row, linked_kind, parent_id)
             if linked_kind == 'Drop schedules':
                 parents = [parent for parent in parents if parent.source == row.source]
             with ui.expansion(f'Direct schedule matches ({len(parents)})').classes('w-full'):

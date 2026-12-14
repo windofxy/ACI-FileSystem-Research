@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from collections.abc import Iterable
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -10,9 +11,9 @@ import re
 from aci_text_tools.ace_table_parser import ACETableColumn, ACETableRow, LVSTColumnType, parse_ace_table_bytes
 from aci_text_tools.ace_text_parser import ACETextEntry, parse_ace_text
 from .event_time import EventWindow
+from .tss_runtime import PACKAGE_NAME, TSS_PROFILES, TssRoot, package_number, path_root, read_tss_roots, resolve_tss_roots
 
 
-PACKAGE_NAME = re.compile(r'NPWR04428_00-(\d+)', re.IGNORECASE)
 TIME_TYPES = (LVSTColumnType.DATE, LVSTColumnType.TIME, LVSTColumnType.DATE, LVSTColumnType.TIME)
 STANDARD_WINDOW = (0x72B5C53E, 0xC3649538, 0xEC64C9A0, 0x5DB599A6)
 SCHEDULE_WINDOW = (0xC9593D6F, 0xDF8C1FB7, 0x8CA04356, 0x38A4B1DD)
@@ -92,11 +93,6 @@ def hash_text(value: int | None) -> str:
     return f'0x{value:08X}' if value is not None else ''
 
 
-def package_number(name: str) -> int:
-    match = PACKAGE_NAME.fullmatch(name)
-    return int(match[1]) if match else -1
-
-
 @dataclass(frozen=True, slots=True)
 class TextReference:
     hash_id: int | None
@@ -121,6 +117,7 @@ class TextIndex:
     def __init__(self) -> None:
         self.hashes: dict[int, list[ACETextEntry]] = defaultdict(list)
         self.labels: dict[str, list[ACETextEntry]] = defaultdict(list)
+        self.files: dict[Path, list[ACETextEntry]] = {}
 
     def read(self, paths: list[Path], warnings: list[str]) -> None:
         for path in paths:
@@ -129,10 +126,14 @@ class TextIndex:
             except (OSError, ValueError) as error:
                 warnings.append(f'{path}: {error}')
                 continue
-            for entry in container.entries:
-                self.hashes[entry.hash_value].append(entry)
-                if entry.hash_label:
-                    self.labels[entry.hash_label].append(entry)
+            self.files[path] = container.entries
+            self.add(container.entries)
+
+    def add(self, entries: list[ACETextEntry]) -> None:
+        for entry in entries:
+            self.hashes[entry.hash_value].append(entry)
+            if entry.hash_label:
+                self.labels[entry.hash_label].append(entry)
 
 
 class EventText:
@@ -162,11 +163,11 @@ class EventText:
                         self.translations[entry['key']] = value
                         break
 
-    def resolve(self, local: TextIndex, value=None, *, label: str = '') -> TextReference:
+    def resolve(self, local: TextIndex, value=None, *, label: str = '', include_siblings: bool = True) -> TextReference:
         hash_id = hash_int(value)
         if label:
             entries = local.labels.get(label) or self.external.labels.get(label) or []
-            if not entries:
+            if not entries and include_siblings:
                 candidates = {entry.hash_value for index in self.siblings for entry in index.labels.get(label, ())}
                 if len(candidates) == 1:
                     hash_id = next(iter(candidates))
@@ -189,7 +190,7 @@ class EventText:
                     origins.add(source)
                     break
             else:
-                if label and hash_id is not None:
+                if include_siblings and label and hash_id is not None:
                     copies = {
                         _plaintext(entry, language)
                         for index in self.siblings if index is not local
@@ -248,6 +249,20 @@ class EventRow:
 
 
 @dataclass(slots=True)
+class RuntimeEvents:
+    slots: tuple[int, ...]
+    missing_slots: tuple[int, ...]
+    roots: dict[int, TssRoot]
+    unresolved: set[int]
+    rows: dict[str, list[EventRow]]
+    related: dict[tuple[int, str, int], list[EventRow]]
+
+    def links(self, row: EventRow, kind: str, target: int | None = None) -> list[EventRow]:
+        hash_id = path_root(row.relative)
+        return self.related.get((hash_id, kind, row.record_id if target is None else target), []) if hash_id is not None else []
+
+
+@dataclass(slots=True)
 class EventDataset:
     root: Path
     packages: list[str]
@@ -257,9 +272,46 @@ class EventDataset:
     act_count: int
     table_count: int
     related: dict[tuple[str, str, int], list[EventRow]]
+    roots_by_package: dict[str, dict[int, TssRoot]]
+    act_indexes: dict[Path, TextIndex]
+    texts: EventText
+    runtime_views: dict[str, RuntimeEvents] = field(default_factory=dict)
 
     def links(self, row: EventRow, kind: str, target: int | None = None) -> list[EventRow]:
         return self.related.get((row.package, kind, row.record_id if target is None else target), [])
+
+    def runtime_view(self, profile: str) -> RuntimeEvents:
+        if profile in self.runtime_views:
+            return self.runtime_views[profile]
+        slots = TSS_PROFILES[profile]
+        packages = {package_number(name): name for name in self.roots_by_package}
+        active = [packages[slot] for slot in slots if slot in packages]
+        roots, unresolved = resolve_tss_roots([self.roots_by_package[package] for package in active])
+        providers = {hash_id: root.package for hash_id, root in roots.items() if not root.deleted}
+        local = TextIndex()
+        for package, index in self.act_indexes.items():
+            if package.name not in active:
+                continue
+            for path, entries in index.files.items():
+                if providers.get(path_root(path.relative_to(package))) == package.name:
+                    local.add(entries)
+
+        rows: dict[str, list[EventRow]] = {kind: [] for kind in EVENT_KINDS}
+        related: dict[tuple[int, str, int], list[EventRow]] = defaultdict(list)
+        for kind, records in self.rows.items():
+            for row in records:
+                hash_id = path_root(row.relative)
+                if hash_id is None or providers.get(hash_id) != row.package:
+                    continue
+                values = (ref.hash_id for _, ref in row.texts[:len(row.schema.text)])
+                title, references = _event_references(row.schema, row.record_id, values, local, self.texts, include_siblings=False)
+                record = replace(row, title=title, texts=references)
+                rows[kind].append(record)
+                key_id = row.parent_id if row.parent_id is not None else row.record_id
+                related[(hash_id, kind, key_id)].append(record)
+        view = RuntimeEvents(slots, tuple(slot for slot in slots if slot not in packages), roots, unresolved, rows, related)
+        self.runtime_views[profile] = view
+        return view
 
 
 def _paths(folder: Path, suffix: str) -> list[Path]:
@@ -282,6 +334,21 @@ def _read_window(schema: EventSchema, row: ACETableRow) -> EventWindow | None:
     return None
 
 
+def _event_references(
+    schema: EventSchema, row_id: int, values: Iterable[object], local: TextIndex, texts: EventText, *, include_siblings: bool = True,
+) -> tuple[TextReference, tuple[tuple[str, TextReference], ...]]:
+    references = tuple(
+        (name, texts.resolve(local, value, include_siblings=include_siblings)) for (name, _), value in zip(schema.text, values)
+    )
+    if schema.kind == 'Schedules':
+        short = texts.resolve(local, label=f'ShortName_RankEvent{row_id}', include_siblings=include_siblings)
+        long = texts.resolve(local, label=f'LongName_RankEvent{row_id}', include_siblings=include_siblings)
+        title = next((ref for ref in (short, long) if ref.us or ref.jp or ref.translated),
+                     short if short.hash_id is not None else long if long.hash_id is not None else TextReference(None))
+        return title, references + (('Short name', short), ('Long name', long))
+    return references[0][1] if references else TextReference(None), references
+
+
 def _read_events(package: Path, path: Path, data: bytes, local: TextIndex, texts: EventText) -> list[EventRow]:
     table = parse_ace_table_bytes(data, path)
     columns = {column.hash_id: column for column in table.columns}
@@ -296,17 +363,8 @@ def _read_events(package: Path, path: Path, data: bytes, local: TextIndex, texts
             row_id = _value(row, columns, schema.id_column)
             if not isinstance(row_id, int) or row_id <= 0:
                 continue
-            references = tuple(
-                (name, texts.resolve(local, _value(row, columns, hash_id))) for name, hash_id in schema.text
-            )
-            if schema.kind == 'Schedules':
-                short = texts.resolve(local, label=f'ShortName_RankEvent{row_id}')
-                long = texts.resolve(local, label=f'LongName_RankEvent{row_id}')
-                title = next((ref for ref in (short, long) if ref.us or ref.jp or ref.translated),
-                             short if short.hash_id is not None else long if long.hash_id is not None else TextReference(None))
-                references += (('Short name', short), ('Long name', long))
-            else:
-                title = references[0][1] if references else TextReference(None)
+            text_values = (_value(row, columns, hash_id) for _, hash_id in schema.text)
+            title, references = _event_references(schema, row_id, text_values, local, texts)
             parent_id = _value(row, columns, schema.parent)
             values = tuple((name, hash_id, _value(row, columns, hash_id)) for name, hash_id in schema.fields)
             result.append(EventRow(
@@ -363,4 +421,8 @@ def load_events(
             rows[row.schema.kind].append(row)
             key_id = row.parent_id if row.parent_id is not None else row.record_id
             related[(row.package, row.schema.kind, key_id)].append(row)
-    return EventDataset(root, [package.name for package in packages], rows, fingerprints, warnings, act_count, len(files), related)
+    roots = {package.name: read_tss_roots(package, warnings) for package in packages if PACKAGE_NAME.fullmatch(package.name)}
+    return EventDataset(
+        root, [package.name for package in packages], rows, fingerprints, warnings, act_count, len(files), related,
+        roots, {package: indexes[package] for package in packages}, text,
+    )
