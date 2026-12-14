@@ -11,12 +11,22 @@ PACKAGE_NAME = re.compile(r'NPWR04428_00-(\d+)', re.IGNORECASE)
 ROOT_NAME = re.compile(r'0x[0-9a-f]{8}', re.IGNORECASE)
 ROOT_METADATA_SUFFIX = '.metadata.json'
 
-# Region indices 1, 3 and 4 share the same slots. The separate full scan uses a 16-bit mask.
-TSS_PROFILES = {
+# Region indices 1, 3 and 4 share the same slots.
+REGIONAL_TSS_PROFILES = {
     'region_0': (0, 5, 6),
     'regions_1_3_4': (0, 1, 2),
     'region_2': (0, 9, 10),
-    'full_scan': tuple(range(16)),
+}
+
+FULL_SCAN_SLOTS = tuple(range(16))
+TSS_PROFILES = {
+    **REGIONAL_TSS_PROFILES,
+    'full_scan': FULL_SCAN_SLOTS,
+    # The full scan leaves already mounted, unchanged regional files registered in their original order.
+    **{
+        f'full_scan_after_{region}': slots + tuple(slot for slot in FULL_SCAN_SLOTS if slot not in slots)
+        for region, slots in REGIONAL_TSS_PROFILES.items()
+    },
 }
 
 

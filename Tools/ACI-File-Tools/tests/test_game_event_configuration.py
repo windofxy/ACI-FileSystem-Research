@@ -110,6 +110,24 @@ class GameEventConfigurationTest(unittest.TestCase):
         self.assertEqual(resolved.roots[drop].package, late.name)
         self.assertEqual(resolved.rows['Drop schedules'], [])
 
+    def test_full_scan_retains_the_original_registration_of_unchanged_region_roots(self):
+        unpack = self.base / 'Unpack'
+        drop = 0x761B5E0D
+        slot_one = self.source.parents[1]
+        slot_five = unpack / 'NPWR04428_00-5'
+        root_metadata(slot_one, drop, 20)
+        root_metadata(slot_five, drop, 20)
+        dataset = load_events(unpack)
+
+        cold = dataset.runtime_view('full_scan')
+        self.assertEqual(cold.roots[drop].package, slot_five.name)
+        self.assertEqual(cold.rows['Drop schedules'], [])
+
+        warm = dataset.runtime_view('full_scan_after_region_0')
+        self.assertEqual(warm.slots, (0, 5, 6, 1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15))
+        self.assertEqual(warm.roots[drop].package, slot_one.name)
+        self.assertEqual([row.record_id for row in warm.rows['Drop schedules']], [12, 13])
+
     def test_runtime_text_follows_the_winning_act_root(self):
         unpack = self.base / 'Unpack'
         data_package = self.source.parents[1]
