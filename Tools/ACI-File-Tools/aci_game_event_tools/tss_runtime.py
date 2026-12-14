@@ -13,11 +13,19 @@ PACKAGE_NAME = re.compile(r'NPWR04428_00-(\d+)', re.IGNORECASE)
 ROOT_NAME = re.compile(r'0x[0-9a-f]{8}', re.IGNORECASE)
 ROOT_METADATA_SUFFIX = '.metadata.json'
 
-# Region indices 1, 3 and 4 share the same slots.
+_REGIONS = {
+    0: ('North America', (0, 5, 6)),
+    1: ('United Kingdom', (0, 1, 2)),
+    2: ('Europe', (0, 9, 10)),
+    3: ('Japan', (0, 1, 2)),
+    4: ('Asia', (0, 1, 2)),
+}
+_REGION_LABELS = {f'region_{index}': f'{name} (Region {index})' for index, (name, _) in _REGIONS.items()}
+
 REGIONAL_TSS_PROFILES = {
-    'region_0': (0, 5, 6),
-    'regions_1_3_4': (0, 1, 2),
-    'region_2': (0, 9, 10),
+    **{f'region_{index}': slots for index, (_, slots) in _REGIONS.items()},
+    # These three regions have identical slot orders, so the input cannot distinguish them.
+    'regions_1_3_4': _REGIONS[1][1],
 }
 
 FULL_SCAN_SLOTS = tuple(range(16))
@@ -31,18 +39,21 @@ TSS_PROFILES = {
     },
 }
 TSS_PROFILE_LABELS = {
-    'region_0': 'Region 0 · 0 → 5 → 6',
-    'regions_1_3_4': 'Regions 1 / 3 / 4 · 0 → 1 → 2',
-    'region_2': 'Region 2 · 0 → 9 → 10',
+    **{
+        region: f'{label} · {" → ".join(map(str, REGIONAL_TSS_PROFILES[region]))}'
+        for region, label in _REGION_LABELS.items()
+    },
+    'regions_1_3_4': 'Shared order · UK (1) / Japan (3) / Asia (4)',
     'full_scan': 'Full-slot path · 0 → 15',
-    'full_scan_after_region_0': 'Full-slot path after region 0',
-    'full_scan_after_regions_1_3_4': 'Full-slot path after regions 1 / 3 / 4',
-    'full_scan_after_region_2': 'Full-slot path after region 2',
+    **{f'full_scan_after_{region}': f'Full scan after {label}' for region, label in _REGION_LABELS.items()},
 }
 
 
 def suggest_tss_profile(available: set[int]) -> str:
-    matches = {name: len(available.intersection(slots[1:])) for name, slots in REGIONAL_TSS_PROFILES.items()}
+    matches = {
+        name: len(available.intersection(REGIONAL_TSS_PROFILES[name][1:]))
+        for name in ('region_0', 'regions_1_3_4', 'region_2')
+    }
     profile = max(matches, key=matches.__getitem__)
     return 'full_scan' if available - {0} and not matches[profile] else profile
 

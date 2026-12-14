@@ -9,6 +9,7 @@ from unittest.mock import patch
 from aci_game_event_tools.event_edits import export_events, row_key
 from aci_game_event_tools.event_parser import load_events
 from aci_game_event_tools.event_time import parse_window
+from aci_game_event_tools.tss_runtime import TSS_PROFILE_LABELS, suggest_tss_profile
 from aci_text_tools.ace_table_builder import export_edited_ace_table
 from aci_text_tools.ace_table_parser import LVSTColumnType, parse_ace_table
 from aci_text_tools.ace_text_parser import ACETextEntry
@@ -127,6 +128,31 @@ class GameEventConfigurationTest(unittest.TestCase):
         self.assertEqual(warm.slots, (0, 5, 6, 1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15))
         self.assertEqual(warm.roots[drop].package, slot_one.name)
         self.assertEqual([row.record_id for row in warm.rows['Drop schedules']], [12, 13])
+
+    def test_each_named_region_preserves_its_startup_order_during_a_full_scan(self):
+        dataset = load_events(self.base / 'Unpack')
+        regions = (
+            ('North America', (0, 5, 6)),
+            ('United Kingdom', (0, 1, 2)),
+            ('Europe', (0, 9, 10)),
+            ('Japan', (0, 1, 2)),
+            ('Asia', (0, 1, 2)),
+        )
+        for index, (name, startup) in enumerate(regions):
+            with self.subTest(region=name):
+                profile = f'region_{index}'
+                warm_profile = f'full_scan_after_{profile}'
+                label = f'{name} (Region {index})'
+                self.assertIn(label, TSS_PROFILE_LABELS[profile])
+                self.assertIn(label, TSS_PROFILE_LABELS[warm_profile])
+                self.assertEqual(dataset.runtime_view(profile).slots, startup)
+                self.assertEqual(dataset.runtime_view(warm_profile).slots, startup + tuple(
+                    slot for slot in range(16) if slot not in startup
+                ))
+
+        shared = suggest_tss_profile({0, 1, 2})
+        self.assertEqual(shared, 'regions_1_3_4')
+        self.assertIn(shared, TSS_PROFILE_LABELS)
 
     def test_runtime_text_follows_the_winning_act_root(self):
         unpack = self.base / 'Unpack'
