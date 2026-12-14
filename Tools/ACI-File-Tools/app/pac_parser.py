@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import lru_cache
 from io import BufferedReader
@@ -9,6 +10,8 @@ import re
 import struct
 from typing import Callable
 import zlib
+
+from app.fhm_precedence import SOURCE_PRIORITIES, fhm_precedence
 
 
 _DPL_HEADER_STRUCT = struct.Struct(">4sIIii")
@@ -160,6 +163,7 @@ class PACDirectoryEntry:
     header: FHMHeader
     priority: int
     relative_path: str
+    package_index: int | None = None
 
 
 @dataclass(slots=True)
@@ -228,7 +232,7 @@ class ParsedFHMContainer:
     items: list[FHMItem]
 
 
-_PAC_PRIORITY_RE = re.compile(r"^DATA(\d{2,3})(?:_(\d+))?$", re.IGNORECASE)
+_DATA_PAC_RE = re.compile(r"DATA(\d{2,3})(?:_(\d+))?", re.IGNORECASE)
 
 
 def parse_pac_file(path: str | Path) -> PACFile:
@@ -277,63 +281,60 @@ def parse_tss_directory(path: str | Path) -> list[TSSFile]:
     return tss_files
 
 
-def get_pac_merge_priority(path: str | Path) -> int:
-    pac_path = Path(path)
-    match = _PAC_PRIORITY_RE.match(pac_path.stem)
+def _pac_source(path: Path) -> tuple[int, tuple[int, int, int]] | None:
+    match = _DATA_PAC_RE.fullmatch(path.stem)
     if match is None:
-        return -1
-
-    priority = int(match.group(1))
-    if 10 <= priority < 20 or 20 <= priority < 30:
-        return -1
-
-    merged_priority = priority * 1000
-    sub_priority = match.group(2)
-    if sub_priority is not None:
-        merged_priority += int(sub_priority)
-
-    if merged_priority == 99000:
-        return -1
-
-    return merged_priority
+        return None
+    number, suffix = match.groups()
+    archive_id = int(number)
+    part = int(suffix or 0)
+    if suffix is not None and len(number) == 3:
+        # DLC catalogs are visited in descending order and their PAC parts in ascending order.
+        return SOURCE_PRIORITIES[4], (2, -archive_id, part)
+    if 10 <= archive_id < 30 or (archive_id == 99 and part == 0):
+        return None
+    if 90 <= archive_id <= 94 and suffix is None:
+        return SOURCE_PRIORITIES[6], (1, archive_id, part)
+    return SOURCE_PRIORITIES[2], (0, archive_id, part)
 
 
-def parse_pac_directory_merged(path: str | Path) -> list[PACDirectoryEntry]:
+def resolve_fhm_roots(registered: Iterable[PACDirectoryEntry]) -> list[PACDirectoryEntry]:
+    winners: dict[int, PACDirectoryEntry] = {}
+    for entry in registered:
+        hash_id = entry.header.hash_id
+        previous = winners.get(hash_id)
+        if previous is None or fhm_precedence(entry.header.date_raw, entry.priority) >= fhm_precedence(
+            previous.header.date_raw, previous.priority,
+        ):
+            winners[hash_id] = entry
+    return sorted(winners.values(), key=lambda entry: (entry.header.group_id, entry.header.hash_id))
+
+
+def parse_pac_directory_merged(path: str | Path, *, include_deleted: bool = False) -> list[PACDirectoryEntry]:
     root_path = Path(path)
     if not root_path.is_dir():
         raise ValueError("Merged PAC mode requires a directory path.")
 
-    pac_entries: list[tuple[int, PACFile]] = []
-    for pac_path in sorted(path for path in root_path.rglob("*") if path.is_file() and path.suffix.lower() == ".pac"):
-        priority = get_pac_merge_priority(pac_path)
-        if priority < 0:
+    archives: list[tuple[tuple[int, int, int], int, Path]] = []
+    for pac_path in root_path.rglob("*"):
+        if pac_path.suffix.lower() != ".pac" or not pac_path.is_file():
             continue
-        pac_entries.append((priority, parse_pac_file(pac_path)))
+        source = _pac_source(pac_path)
+        if source is not None:
+            priority, registration = source
+            archives.append((registration, priority, pac_path))
 
-    if not pac_entries:
+    if not archives:
         raise ValueError("No mergeable DATA*.PAC files were found in the selected directory.")
 
-    merged_entries_by_hash: dict[int, PACDirectoryEntry] = {}
-    shadowed_hashes: set[int] = set()
-    for priority, pac_file in sorted(pac_entries, key=lambda item: (-item[0], item[1].path.name.lower())):
-        relative_path = str(pac_file.path.relative_to(root_path))
-        for header in pac_file.fhm_headers:
-            if header.hash_id in merged_entries_by_hash or header.hash_id in shadowed_hashes:
-                continue
-            if header.is_deleted:
-                shadowed_hashes.add(header.hash_id)
-                continue
-            merged_entries_by_hash[header.hash_id] = PACDirectoryEntry(
-                pac_file=pac_file,
-                header=header,
-                priority=priority,
-                relative_path=relative_path,
-            )
+    def registered():
+        for _, priority, pac_path in sorted(archives, key=lambda item: (item[0], str(item[2]).casefold(), item[2])):
+            pac_file = parse_pac_file(pac_path)
+            relative_path = str(pac_path.relative_to(root_path))
+            for header in pac_file.fhm_headers:
+                yield PACDirectoryEntry(pac_file, header, priority, relative_path)
 
-    return sorted(
-        merged_entries_by_hash.values(),
-        key=lambda entry: (entry.header.group_id, entry.header.hash_id, entry.relative_path.lower()),
-    )
+    return [entry for entry in resolve_fhm_roots(registered()) if include_deleted or not entry.header.is_deleted]
 
 
 def read_fhm_blob(pac_file: PACFile, header: FHMHeader) -> bytes:

@@ -93,6 +93,8 @@ FHMMemoryRange[memoryRangeCount]
 
 This area is not fixed-size because `memoryRangeCount` varies per entry.
 
+PAC Explorer folder merges follow the installed-game source layout. Base `DATA00/01.PAC` use source priority `7`, installed `DATA90–94.PAC` use `4`, and DLC `DATA%03d_%02d.PAC` use `5`. DLC catalogs register in descending order and their PAC parts in ascending order. A TSS overlay uses priority `2` and the selected slot order. These priority values break ties only after comparing FHM `DateRaw`. [Runtime lookup and deletion markers](Game_Event_Configuration.md#同哈希资源的覆盖)
+
 ### FHM Header
 
 Size: `0x48`

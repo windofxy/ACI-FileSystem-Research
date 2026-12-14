@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 import re
 
+from app.fhm_precedence import TSS_PRIORITY, fhm_precedence
+
 
 PACKAGE_NAME = re.compile(r'NPWR04428_00-(\d+)', re.IGNORECASE)
 ROOT_NAME = re.compile(r'0x[0-9a-f]{8}', re.IGNORECASE)
@@ -28,11 +30,31 @@ TSS_PROFILES = {
         for region, slots in REGIONAL_TSS_PROFILES.items()
     },
 }
+TSS_PROFILE_LABELS = {
+    'region_0': 'Region 0 · 0 → 5 → 6',
+    'regions_1_3_4': 'Regions 1 / 3 / 4 · 0 → 1 → 2',
+    'region_2': 'Region 2 · 0 → 9 → 10',
+    'full_scan': 'Full-slot path · 0 → 15',
+    'full_scan_after_region_0': 'Full-slot path after region 0',
+    'full_scan_after_regions_1_3_4': 'Full-slot path after regions 1 / 3 / 4',
+    'full_scan_after_region_2': 'Full-slot path after region 2',
+}
+
+
+def suggest_tss_profile(available: set[int]) -> str:
+    matches = {name: len(available.intersection(slots[1:])) for name, slots in REGIONAL_TSS_PROFILES.items()}
+    profile = max(matches, key=matches.__getitem__)
+    return 'full_scan' if available - {0} and not matches[profile] else profile
 
 
 def package_number(name: str) -> int:
     match = PACKAGE_NAME.fullmatch(name)
     return int(match[1]) if match else -1
+
+
+def runtime_package_slot(name: str) -> int | None:
+    slot = package_number(name)
+    return slot if slot in FULL_SCAN_SLOTS and name.casefold() == f'npwr04428_00-{slot}' else None
 
 
 def root_hash(name: str) -> int | None:
@@ -88,5 +110,5 @@ def resolve_tss_roots(packages: list[dict[int, TssRoot]]) -> tuple[dict[int, Tss
             unresolved.add(hash_id)
             continue
         # TSS sources have the same type priority. A newer registration wins equal dates.
-        winners[hash_id] = max(reversed(roots), key=lambda root: root.date_raw or 0)
+        winners[hash_id] = max(reversed(roots), key=lambda root: fhm_precedence(root.date_raw or 0, TSS_PRIORITY))
     return winners, unresolved

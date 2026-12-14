@@ -2,8 +2,11 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 
+from aci_game_event_tools.tss_runtime import TSS_PROFILES, runtime_package_slot
+from app.fhm_precedence import TSS_PRIORITY
 from app.pac_parser import (
     DPLCompressionHeader,
     FHMItem,
@@ -24,6 +27,7 @@ from app.pac_parser import (
     parse_tss_file,
     read_fhm_blob_with_compression_headers,
     read_fhm_blob_with_compression_headers_from_buffer,
+    resolve_fhm_roots,
     write_export_metadata_json,
     write_pac_archive_metadata_json,
 )
@@ -66,7 +70,7 @@ class ContainerView:
 
 
 class ArchiveWorkspace:
-    def __init__(self, format_name: str, path: Path) -> None:
+    def __init__(self, format_name: str, path: Path, tss_overlay: Path | None = None) -> None:
         self.format = format_name
         self.path = path
         self.pac: PACFile | None = None
@@ -76,24 +80,60 @@ class ArchiveWorkspace:
         self.standalone: ContainerView | None = None
         self.package_roots: list[list[PACDirectoryEntry]] = []
         self.package_name_counts: Counter[str] = Counter()
+        self.package_folder = path if path.is_dir() else path.parent
+        self.slot_packages: dict[int, int] = {}
+        self._runtime_entries: dict[str, list[Entry]] = {}
+        if tss_overlay is not None and (format_name != 'PAC' or not path.is_dir()):
+            raise ValueError('Choose a PAC folder to load a TSS overlay.')
+
         if format_name == 'FHM':
             blob = path.read_bytes()
             self.standalone = ContainerView(blob, parse_fhm_container(blob), None)
         elif format_name == 'TSS':
             self.packages = parse_tss_directory(path) if path.is_dir() else [parse_tss_file(path)]
-            self.package_roots = [self._entries(package.pac_file) for package in self.packages]
-            self.package_name_counts.update(package.path.stem.casefold() for package in self.packages)
             if not path.is_dir():
                 self.start = Location(0)
         elif path.is_dir():
-            self.roots = parse_pac_directory_merged(path)
+            self.roots = parse_pac_directory_merged(path, include_deleted=True)
+            if tss_overlay is not None:
+                self.package_folder = tss_overlay
+                self.packages = [
+                    parse_tss_file(candidate) for candidate in sorted(tss_overlay.iterdir())
+                    if candidate.suffix.casefold() == '.tss' and runtime_package_slot(candidate.stem) is not None
+                    and candidate.is_file()
+                ]
+                if not self.packages:
+                    raise ValueError(f'No numbered NPWR04428_00 TSS files found in {tss_overlay}.')
         else:
             self.pac = parse_pac_file(path)
-            self.roots = self._entries(self.pac)
+            self.roots = [PACDirectoryEntry(self.pac, header, 0, path.name) for header in self.pac.fhm_headers]
 
-    @staticmethod
-    def _entries(pac: PACFile) -> list[PACDirectoryEntry]:
-        return [PACDirectoryEntry(pac, header, 0, pac.path.name) for header in pac.fhm_headers]
+        for index, package in enumerate(self.packages):
+            relative = package.path.relative_to(self.package_folder)
+            self.package_roots.append([
+                PACDirectoryEntry(package.pac_file, header, TSS_PRIORITY, str(relative), index)
+                for header in package.pac_file.fhm_headers
+            ])
+            self.package_name_counts[package.path.stem.casefold()] += 1
+            slot = runtime_package_slot(package.path.stem)
+            if slot is not None and relative.parent == Path('.'):
+                if slot in self.slot_packages:
+                    raise ValueError(f'Multiple TSS files in {self.package_folder} use slot {slot}.')
+                self.slot_packages[slot] = index
+
+    def runtime_entries(self, profile: str) -> list[Entry]:
+        if profile not in self._runtime_entries:
+            slots = TSS_PROFILES[profile]
+            tss_sources = (self.package_roots[self.slot_packages[slot]] for slot in slots if slot in self.slot_packages)
+            winners = resolve_fhm_roots(chain(self.roots, *tss_sources))
+            pac_indexes = {entry.header.hash_id: index for index, entry in enumerate(self.roots)}
+            entries = []
+            for root in winners:
+                hash_id = root.header.hash_id
+                index = root.header.index if root.package_index is not None else pac_indexes[hash_id]
+                entries.append(Entry('root', hash_label(hash_id), Location(root.package_index, index)))
+            self._runtime_entries[profile] = entries
+        return self._runtime_entries[profile]
 
     def root(self, location: Location) -> PACDirectoryEntry:
         assert location.root_index is not None
@@ -103,7 +143,7 @@ class ArchiveWorkspace:
     def listing(self, location: Location, view: ContainerView | None) -> list[Entry]:
         if view is not None:
             return [Entry('item', item.display_name, location, item) for item in view.container.items]
-        if self.packages and location.package_index is None:
+        if self.format == 'TSS' and self.packages and location.package_index is None:
             return [Entry('package', package.path.name, Location(index)) for index, package in enumerate(self.packages)]
         roots = self.roots if location.package_index is None else self.package_roots[location.package_index]
         return [
@@ -114,7 +154,7 @@ class ArchiveWorkspace:
     def breadcrumb(self, location: Location) -> str:
         parts = [self.path.name]
         if self.path.is_dir() and location.package_index is not None:
-            parts.append(str(self.packages[location.package_index].path.relative_to(self.path)))
+            parts.append(str(self.packages[location.package_index].path.relative_to(self.package_folder)))
         if location.root_index is not None:
             parts.append(hash_label(self.root(location).header.hash_id))
         parts.extend(str(index) for index in location.children)
@@ -126,7 +166,7 @@ class ArchiveWorkspace:
     def package_target(self, base: Path, package_index: int) -> Path:
         package = self.packages[package_index]
         if self.package_name_counts[package.path.stem.casefold()] > 1:
-            return base / package.path.relative_to(self.path).with_suffix('')
+            return base / package.path.relative_to(self.package_folder).with_suffix('')
         return base / package.path.stem
 
     def write_archive_metadata(self, base: Path, package_index: int | None) -> None:

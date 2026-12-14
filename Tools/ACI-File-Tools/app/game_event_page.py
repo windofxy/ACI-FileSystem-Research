@@ -7,7 +7,7 @@ from nicegui import ui
 from aci_game_event_tools.event_edits import EventRowKey, export_events, export_targets, row_key
 from aci_game_event_tools.event_parser import EVENT_KINDS, EventDataset, EventRow, RuntimeEvents, hash_text, load_events
 from aci_game_event_tools.event_time import EventWindow, parse_window
-from aci_game_event_tools.tss_runtime import REGIONAL_TSS_PROFILES, package_number
+from aci_game_event_tools.tss_runtime import TSS_PROFILE_LABELS, package_number, suggest_tss_profile
 from app.ui_common import OUTPUT_DIR, EntryTable, Tasks, columns, confirm, key_values, local_path, path_field, pick_path, show_error
 
 
@@ -55,15 +55,7 @@ class GameEventPage:
                         label='View', value='content', on_change=self.refresh,
                     ).props('outlined dense').classes('grow min-w-40')
                     self.profile = ui.select(
-                        {
-                            'region_0': 'Region 0 · 0 → 5 → 6',
-                            'regions_1_3_4': 'Regions 1 / 3 / 4 · 0 → 1 → 2',
-                            'region_2': 'Region 2 · 0 → 9 → 10',
-                            'full_scan': 'Full-slot path · 0 → 15',
-                            'full_scan_after_region_0': 'Full-slot path after region 0',
-                            'full_scan_after_regions_1_3_4': 'Full-slot path after regions 1 / 3 / 4',
-                            'full_scan_after_region_2': 'Full-slot path after region 2',
-                        },
+                        TSS_PROFILE_LABELS,
                         label='TSS load profile', value='region_0', on_change=self.refresh,
                     ).props('outlined dense').classes('grow min-w-40')
                 self.runtime_status = ui.label('').classes('muted break-words')
@@ -109,9 +101,7 @@ class GameEventPage:
         self.selection = None
         self.packages.set_options({'': 'All packages', **{name: name for name in dataset.packages}}, value='')
         available = {package_number(name) for name in dataset.roots_by_package}
-        matches = {name: len(available.intersection(slots[1:])) for name, slots in REGIONAL_TSS_PROFILES.items()}
-        profile = max(matches, key=matches.__getitem__)
-        self.profile.set_value('full_scan' if available - {0} and not matches[profile] else profile)
+        self.profile.set_value(suggest_tss_profile(available))
         self.warnings_button.set_enabled(bool(dataset.warnings))
         self.status.set_text(
             f'{len(dataset.packages):,} packages · {len(dataset.rows["Schedules"]):,} schedule rows · '

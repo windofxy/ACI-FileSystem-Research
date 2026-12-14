@@ -4,10 +4,11 @@ from pathlib import Path
 
 from nicegui import ui
 
+from aci_game_event_tools.tss_runtime import TSS_PROFILE_LABELS, TSS_PROFILES, suggest_tss_profile
 from app.archive_workspace import ArchiveReader, ArchiveWorkspace, ContainerView, Entry, Location
 from app.pac_parser import build_fhm_item_metadata, build_root_fhm_metadata, format_ace_date, format_ace_date_rev, list_resource_type_infos
 from app.ui_common import (
-    INPUT_DIR, OUTPUT_DIR, EntryTable, Tasks, bytes_label, columns, confirm, key_values, local_path, pick_path, show_error,
+    INPUT_DIR, OUTPUT_DIR, EntryTable, Tasks, bytes_label, columns, confirm, key_values, local_path, path_field, pick_path, show_error,
 )
 
 
@@ -23,6 +24,9 @@ class ExplorerPage:
         self.selected: Entry | None = None
         self.recursive_results = False
         self.output_dir: Path | None = None
+        self.tss_overlay: ui.input | None = None
+        self.tss_profile: ui.select | None = None
+        self.profile_status: ui.label | None = None
 
         with ui.column().classes('panel w-full gap-3'):
             with ui.row().classes('w-full items-center gap-2'):
@@ -32,6 +36,17 @@ class ExplorerPage:
                 ui.button('Open file', icon='insert_drive_file', on_click=self.open_file).props('outline')
                 if format_name != 'FHM':
                     ui.button('Open folder', icon='folder_open', on_click=self.open_folder).props('outline')
+            if format_name == 'PAC':
+                self.tss_overlay = path_field('TSS overlay folder (optional)', mode='folder')
+                self.tss_overlay.on('keydown.enter', self.load_path)
+            if format_name in ('PAC', 'TSS'):
+                raw_view = 'PAC roots' if format_name == 'PAC' else 'Packages'
+                self.tss_profile = ui.select(
+                    {'': raw_view, **TSS_PROFILE_LABELS}, label='TSS load profile', value='', on_change=self.change_profile,
+                ).props('outlined dense').classes('w-full')
+                self.tss_profile.set_visibility(False)
+                self.profile_status = ui.label('').classes('muted')
+                self.profile_status.set_visibility(False)
             self.status = ui.label(f'Open a {format_name} file to inspect its contents.').classes('muted break-all')
 
         with ui.element('div').classes('inspection-layout'):
@@ -80,10 +95,12 @@ class ExplorerPage:
     async def load_path(self) -> None:
         try:
             path = local_path(self.path.value)
+            overlay_value = (self.tss_overlay.value or '').strip() if self.tss_overlay is not None else ''
+            overlay = local_path(overlay_value) if overlay_value and path.is_dir() else None
         except ValueError as error:
             show_error('Open source', str(error))
             return
-        workspace = await self.tasks.run(f'Opening {self.format}', lambda _: ArchiveWorkspace(self.format, path))
+        workspace = await self.tasks.run(f'Opening {self.format}', lambda _: ArchiveWorkspace(self.format, path, overlay))
         if workspace is None:
             return
         self.workspace = workspace
@@ -91,7 +108,39 @@ class ExplorerPage:
         self.location = workspace.start
         self.view = workspace.standalone
         self.status.set_text(str(path))
+        if self.tss_profile is not None:
+            slots = set(workspace.slot_packages)
+            self.tss_profile.set_visibility(path.is_dir() and bool(slots))
+            self.tss_profile.set_value(suggest_tss_profile(slots) if overlay else '')
+            self.update_profile_status()
         self.refresh()
+
+    @property
+    def profile(self) -> str:
+        return self.tss_profile.value if self.tss_profile is not None else ''
+
+    def change_profile(self) -> None:
+        workspace = self.workspace
+        if workspace is not None:
+            self.location, self.view = workspace.start, workspace.standalone
+            self.reader = workspace.reader()
+            self.update_profile_status()
+            self.refresh()
+
+    def update_profile_status(self) -> None:
+        if self.profile_status is None:
+            return
+        slots = []
+        if self.profile:
+            slots = [str(slot) for slot in TSS_PROFILES[self.profile] if slot not in self.workspace.slot_packages]
+        self.profile_status.set_visibility(bool(slots))
+        self.profile_status.set_text(f'Slots absent from the input · {", ".join(slots)}' if slots else '')
+
+    def listing(self, location: Location, view: ContainerView | None) -> list[Entry]:
+        workspace = self.workspace
+        if self.profile and view is None and location == workspace.start:
+            return workspace.runtime_entries(self.profile)
+        return workspace.listing(location, view)
 
     def refresh(self, selected_index: int | None = None) -> None:
         self.query.set_value('')
@@ -104,9 +153,12 @@ class ExplorerPage:
             self.back.disable()
             self.set_entries([])
             return
-        self.crumb.set_text(self.workspace.breadcrumb(self.location))
+        crumb = self.workspace.breadcrumb(self.location)
+        if self.profile and self.location == self.workspace.start:
+            crumb += ' / Effective roots'
+        self.crumb.set_text(crumb)
         self.back.set_enabled(self.location != self.workspace.start)
-        entries = self.workspace.listing(self.location, self.view)
+        entries = self.listing(self.location, self.view)
         self.set_entries(entries, selected_index)
 
     def set_entries(self, entries: list[Entry], selected_index: int | None = None) -> None:
@@ -192,14 +244,16 @@ class ExplorerPage:
             if found is None:
                 return
         else:
-            found = [entry for entry in workspace.listing(location, view) if matches(entry)]
+            found = [entry for entry in self.listing(location, view) if matches(entry)]
         self.recursive_results = recursive
         self.set_entries(found)
 
     def root_entries(self, *, all_packages: bool = False) -> list[Entry]:
         workspace = self.workspace
         assert workspace is not None
-        if workspace.packages and (all_packages or self.location.package_index is None):
+        if self.profile:
+            return workspace.runtime_entries(self.profile)
+        if workspace.format == 'TSS' and workspace.packages and (all_packages or self.location.package_index is None):
             return [
                 root
                 for package in range(len(workspace.packages))
@@ -242,8 +296,10 @@ class ExplorerPage:
                 root = workspace.root(selected.location)
                 ui.label(selected.name).classes('item-title')
                 values = [('Source', root.relative_path)]
-                if workspace.path.is_dir() and workspace.format == 'PAC':
-                    values.append(('Merge priority', root.priority))
+                if self.profile or workspace.format == 'PAC' and workspace.path.is_dir():
+                    values.append(('Source priority', root.priority))
+                    if root.header.is_deleted:
+                        values.append(('Lookup result', 'Deletion marker masks other versions'))
                 key_values(values)
                 self.metadata(build_root_fhm_metadata(root.header, []))
             elif self.view is not None:
@@ -261,7 +317,8 @@ class ExplorerPage:
                 elif workspace.pac is not None:
                     self.dpl_details(workspace.pac)
                 else:
-                    key_values((('Source folder', workspace.path), ('Packages' if workspace.packages else 'Merged roots', len(self.entries))))
+                    packages_only = workspace.format == 'TSS' and not self.profile
+                    key_values((('Source folder', workspace.path), ('Packages' if packages_only else 'Effective roots', len(self.entries))))
 
     @staticmethod
     def dpl_details(pac) -> None:
@@ -310,7 +367,10 @@ class ExplorerPage:
 
     async def go_back(self) -> None:
         if self.workspace is not None and self.location != self.workspace.start:
-            await self.navigate(self.location.parent())
+            parent = self.location.parent()
+            if self.profile and self.location.root_index is not None and not self.location.children:
+                parent = self.workspace.start
+            await self.navigate(parent)
 
     async def navigate(self, location: Location, selected_index: int | None = None) -> None:
         workspace = self.workspace
@@ -376,7 +436,7 @@ class ExplorerPage:
             return
         reader = workspace.reader()
         target = reader.tree_target(base, location)
-        if self.format != 'TSS' and location.children:
+        if self.format != 'TSS' and location.package_index is None and location.children:
             stem = reader.tree_target(base, Location(location.package_index, location.root_index)).name
             target = base / (stem + '_' + '_'.join(map(str, location.children)))
         result = await self.tasks.run(

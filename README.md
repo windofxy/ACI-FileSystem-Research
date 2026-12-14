@@ -3,7 +3,9 @@ File system research of Ace Combat: Infinity
 
 ## ACI File Tools
 
-The NiceGUI desktop app includes PAC, TSS and FHM explorers and packers, PAC Diff, and the font and text tools from ACI-Localization-Research. The explorers support nested FHM navigation, resource searches and exports with JSON metadata. PAC Explorer can also merge a directory of `DATA*.PAC` archives.
+The NiceGUI desktop app includes PAC, TSS and FHM explorers and packers, PAC Diff, and the font and text tools from ACI-Localization-Research. The explorers support nested FHM navigation, resource searches and exports with JSON metadata.
+
+PAC Explorer merges a folder of `DATA*.PAC` archives and can apply a separate TSS overlay folder. TSS Explorer can browse individual packages or show effective roots for a runtime load profile. Profiles use the numbered `NPWR04428_00-<slot>.tss` files directly in the selected TSS folder. Effective browsing, search and export use the newest FHM date for each hash, then source priority and registration order to break ties. A winning deletion marker masks the other versions and remains available as metadata. [FHM override rules](Docs/Game_Event_Configuration.md#同哈希资源的覆盖)
 
 Set up the app on Windows with Python 3.11 and Microsoft Edge WebView2.
 
