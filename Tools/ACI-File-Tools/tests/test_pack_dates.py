@@ -7,7 +7,8 @@ import unittest
 from app.pack_dates import load_pack_dates
 from app.pac_builder import pack_directory_to_pac, preview_pac_pack_info
 from app.pac_parser import _DPL_HEADER_STRUCT, _FHM_HEADER_STRUCT, parse_pac_file, parse_tss_file
-from app.tss_builder import pack_directory_to_tss_batch, preview_tss_batch_info
+from app.packer import archive_output_path, pack_archive
+from app.tss_builder import load_tss_pack_source, pack_directory_to_tss_batch, preview_tss_batch_info
 
 
 def write_reference(path, headers, *, wrapper=b''):
@@ -95,3 +96,19 @@ class PackDatesTest(unittest.TestCase):
 
         dates = load_pack_dates((self.reference, tss_reference))
         self.assertEqual([dates.for_root(hash_id) for hash_id in (1, 2, 3)], [2024022901, dates.current, 2025010101])
+
+    def test_packer_writes_one_tss_at_the_requested_file_path(self):
+        write_reference(self.reference / 'DATA00.PAC', [(1, 2024123107, False)])
+        output_path = self.base / 'output' / 'custom.pac'
+        target = archive_output_path(str(output_path), 'TSS')
+        output = pack_archive(
+            'TSS', load_tss_pack_source(self.source), target, None, overwrite=False, reference_dirs=(self.reference,),
+        )
+
+        self.assertEqual(output, output_path.with_suffix('.tss'))
+        self.assertEqual(list(output.parent.iterdir()), [output])
+        tss = parse_tss_file(output)
+        self.assertEqual(tss.inner_offset, 11)
+        self.assertEqual(tss.pac_file.fhm_headers[0].date_raw, 2025010101)
+        with self.assertRaisesRegex(ValueError, 'output file path'):
+            archive_output_path(str(output.parent), 'TSS')
