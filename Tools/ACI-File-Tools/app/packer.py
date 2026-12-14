@@ -116,7 +116,7 @@ class PackerPage:
                         self.reference_fields.append(field)
             if not standalone:
                 self.compact_diff = ui.checkbox('Compact TSS diff (use original reference archives)', on_change=self.invalidate_preview)
-                self.rpcs3_patch = ui.checkbox('Load slot 15 in the main phase (RPCS3 patch, NPUB31347 02.11)')
+                self.rpcs3_patch = ui.checkbox('Preload slot 15 before startup resources (RPCS3 patch, NPUB31347 02.11)')
                 self.rpcs3_patch.set_visibility(False)
                 self.output_field.on_value_change(self.update_patch_option)
             with ui.row().classes('w-full items-center gap-3'):

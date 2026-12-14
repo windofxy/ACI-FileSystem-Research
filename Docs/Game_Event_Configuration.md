@@ -42,9 +42,24 @@
 
 ### 启动阶段追加槽 15
 
-对 `NPUB31347` 02.11，在 PAC/TSS Packer 勾选 **Load slot 15 in the main phase (RPCS3 patch, NPUB31347 02.11)**，即可随 `NPWR04428_00-15.tss` 生成 `NPWR04428_00-15.rpcs3.patch.yml`。将 TSS 放入 `portable/tss`，在 RPCS3 补丁管理器导入 YAML，启用 **ACI File Tools - Load TSS slot 15 during the main startup phase**，并关闭旧的 **ACI File Tools - Load TSS slot 15 after the regional menu slot**。已有的槽 `15` 包可直接配合新版补丁使用。[RPCS3 补丁导入实现](https://github.com/RPCS3/rpcs3/blob/master/rpcs3/rpcs3qt/patch_manager_dialog.cpp#L916)
+对 `NPUB31347` 02.11，在 PAC/TSS Packer 勾选 **Preload slot 15 before startup resources (RPCS3 patch, NPUB31347 02.11)**，即可随 `NPWR04428_00-15.tss` 生成 `NPWR04428_00-15.rpcs3.patch.yml`。将 TSS 放入 `portable/tss`，在 RPCS3 补丁管理器导入 YAML，启用 **ACI File Tools - Preload TSS slot 15 before startup resources**，并关闭两种旧的 ACI File Tools 槽 `15` 补丁。已有的槽 `15` 包可直接配合新版补丁使用，部署保留原版 DATA 和槽 `0–14` 的 TSS。[RPCS3 补丁导入实现](https://github.com/RPCS3/rpcs3/blob/master/rpcs3/rpcs3qt/patch_manager_dialog.cpp#L916)
 
-补丁以 PPU 哈希 `PPU-11c753d6e0dd75f571e961e4f9f6c6500b57e74a` 匹配版本。`StartLoadTss` 的 `0xB94BC` 读取区域主包掩码，补丁把 `0xB94C0` 的 `ori r4, r4, 1` 改为 `ori r4, r4, 0x8001`，因此主包请求同时包含槽 `0`、区域主槽和槽 `15`。`StartLoadMenuTss` 仍使用原版区域菜单掩码。部署时可继续使用原版 `DATA99.PAC` 和槽 `0–14` 的 TSS。
+补丁以 PPU 哈希 `PPU-11c753d6e0dd75f571e961e4f9f6c6500b57e74a` 匹配版本。游戏在 `sub_1D972C` 调用 `sceNpManagerGetNetworkTime`，其成功分支从 `0x1D9754` 开始。补丁在此确认 TSS 管理器已就绪，每次启动尝试一次。它临时调用 `sceNpTusInit(0)`，通过 `sub_969800` 同步提交 `0x8000`，然后调用 `sceNpTusTerm`，恢复原函数的返回值和后续指令。游戏稍后按原流程再次初始化 TUS。早期未取得 PSN 网络时间或初始化失败时，后续主包请求仍包含槽 `15`。
+
+在窗口化 RPCS3 `0.0.42-2893b42a` 上，使用 RPCN、`Debug Console Mode` 和 PPU LLVM 验证生成的 YAML。区域 `0` 实测挂载顺序为 `15 → 0 → 5 → 6`，四次返回值均为 `0`。主包流程对已挂载的槽 `15` 进行了状态探测，整包只读取了一次。
+
+| 变更根 | 旧主包阶段补丁首次查找 | 预挂载补丁首次查找 |
+| --- | --- | --- |
+| `0xDEC73B58` | `DATA94.PAC` | 槽 `15` |
+| `0x0AC159B1` | `DATA94.PAC` | 槽 `15` |
+| `0x375BA2DC` | `DATA94.PAC` | 槽 `15` |
+| `0xFCC2AC23` | `DATA94.PAC` | 槽 `15` |
+
+新版测试中四项首次查找均在主包请求之前，选中的 FHM 日期均为 `2016010201`。窗口中显示中文启动提示、标题按钮和主菜单。主菜单加载期间对其他根的新查找仍可选中原版 PAC 和槽 `5/6`，本次差分包未包含活动根。
+
+#### 旧版主包阶段补丁
+
+旧版主包阶段补丁只修改 `StartLoadTss` 的 `0xB94C0`，把 `ori r4, r4, 1` 改为 `ori r4, r4, 0x8001`，使主包请求同时包含槽 `0`、区域主槽和槽 `15`。`StartLoadMenuTss` 仍使用原版区域菜单掩码。
 
 在隔离的 RPCS3 `0.0.42-2893b42a` 副本中，验证程序使用模拟 PSN 和 `Debug Console Mode`，依次调用游戏的 `StartLoadTss` 和 `StartLoadMenuTss`，等待主包请求完成后才提交菜单请求。测试使用用户的 132,717,169 字节紧凑差分包及槽 `0–14` 的原版副本。测试结束后，隔离 `DATA99.PAC` 恢复为原始字节。
 
@@ -60,7 +75,7 @@
 
 用原版 `EBOOT.elf` 在隔离副本启动时，RPCS3 的 `Applied patch` 日志确认应用了新版 YAML 的一条指令。该次启动未到达 TSS 请求，表中的挂载与资源覆盖结果来自上述验证程序。
 
-原版菜单 Lua 在 `UI.IsEndLoadTss` 完成且 `UI.IsLoadTssSucceed` 成功后调用 `UI.StartResourceLoadTss`，稍后才调用 `UI.StartLoadMenuTss`。新版补丁让这两步之间发出的根查找也能选中槽 `15`。首个 TSS 请求发出前，游戏已经打开 `DATA94.PAC`，具体画面的资源读取时间仍需在游戏中逐项确认。
+原版菜单 Lua 在 `UI.IsEndLoadTss` 完成且 `UI.IsLoadTssSucceed` 成功后调用 `UI.StartResourceLoadTss`，稍后才调用 `UI.StartLoadMenuTss`。旧版补丁下，窗口化启动时上述四个根已在主包请求前选中 `DATA94.PAC`。槽 `15` 虽然随后挂载成功，启动和菜单的观测区间内没有再次查找这四个根。
 
 ### 紧凑差分 TSS
 

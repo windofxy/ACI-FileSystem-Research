@@ -130,10 +130,10 @@ class PackDatesTest(unittest.TestCase):
 
         pack_archive('TSS', source, target, None, overwrite=False, rpcs3_patch=True, overwrite_patch=True)
         self.assertEqual(patch.read_text(encoding='utf-8'), SLOT_15_PATCH)
-        self.assertEqual(
-            [line.split('#', 1)[0].strip() for line in SLOT_15_PATCH.splitlines() if '[ be32,' in line],
-            ['- [ be32, 0x000B94C0, 0x60848001 ]'],
-        )
+        self.assertIn('[ be32, 0x000B94C0, 0x60848001 ]', SLOT_15_PATCH)
+        self.assertIn('[ alloc, 0x08400000, 0x1000 ]', SLOT_15_PATCH)
+        self.assertIn('[ calloc, 0x001D9754, 46 ]', SLOT_15_PATCH)
+        self.assertEqual(SLOT_15_PATCH.count('[ be32, 0x001D9758,'), 46)
         self.assertEqual(parse_tss_file(target).inner_offset, 0)
         self.assertEqual(source.wrapper_bytes, b'GST444444\r\n')
 
