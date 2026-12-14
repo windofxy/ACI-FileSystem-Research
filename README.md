@@ -26,6 +26,8 @@ For output named `NPWR04428_00-15.tss`, **Generate RPCS3 startup patch (NPUB3134
 
 The optional **PAC reference folder** and **TSS reference folder** both contribute to either output. The packer scans DPL-format `.pac` and `.tss` files in those folders and their subfolders. Each output root uses one calendar day after the newest dated reference with the same `HashID`, or the local build date when no dated match exists. The preview shows the date that will be written.
 
+To build a smaller overlay, enable **Compact TSS diff (use original reference archives)** and point the reference fields at the original archives. The preview lists the changed and new FHM roots. The packer writes those roots in full, preserves explicit deletion markers where they differ from the original, and places compressed data directly after the new DPL directory. [Comparison rules and slot 15 test results](Docs/Game_Event_Configuration.md#紧凑差分-tss)
+
 **Fonts** includes UIFONT View for inspecting glyphs and NUT atlases, and UIFONT Create for standalone atlas generation and template-based UIFONT, UITX and NUT rebuilds. Keep the template's sibling assets in their exported directory tree. The app bundles Microsoft DirectXTex's `texconv.exe` for DXT5 conversion. [DirectXTex license](Tools/ACI-File-Tools/thirdparty/DirectXTex-LICENSE.txt)
 
 **Text** includes ACT viewing, JSON and ParaTranz conversion, batch translation with UTF-16BE charset exports, and ACETable viewing, editing and LVST export.

@@ -14,6 +14,7 @@ from app.pac_builder import pack_directory_to_pac
 from app.pac_parser import format_ace_date_rev, format_memory_type
 from app.rpcs3_slot15 import SLOT_15_PATCH, slot_15_patch_path
 from app.tss_builder import load_tss_pack_source, pack_directory_to_tss, preview_tss_pack_info
+from app.tss_diff import prepare_compact_tss
 from app.ui_common import OUTPUT_DIR, EntryTable, Tasks, bytes_label, columns, confirm, key_values, local_path, metrics, path_field, show_error
 
 
@@ -31,12 +32,18 @@ def archive_output_path(value: str, format_name: str) -> Path:
 
 def pack_archive(
     format_name: str, source, target: Path, report, *, overwrite: bool, reference_dirs: tuple[Path, ...] = (),
-    rpcs3_patch: bool = False, overwrite_patch: bool = False,
+    rpcs3_patch: bool = False, overwrite_patch: bool = False, compact_diff: bool = False,
 ) -> Path:
     if rpcs3_patch and format_name != 'TSS':
         raise ValueError('The RPCS3 startup patch requires a TSS output.')
+    if compact_diff and format_name != 'TSS':
+        raise ValueError('The compact diff requires a TSS output.')
     patch_path = slot_15_patch_path(target) if rpcs3_patch else None
-    dates = load_pack_dates(reference_dirs, report) if format_name in ('PAC', 'TSS') else None
+    if compact_diff:
+        source_folder = source if isinstance(source, (str, Path)) else source.source_dir
+        source, dates = prepare_compact_tss(load_tss_pack_source(source_folder), reference_dirs, report)
+    else:
+        dates = load_pack_dates(reference_dirs, report) if format_name in ('PAC', 'TSS') else None
     target.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix='.aci-pack-', dir=target.parent) as staging:
         work = Path(staging)
@@ -93,6 +100,7 @@ class PackerPage:
         self.default_target: Path | None = None
         self.reference_fields: list[ui.input] = []
         self.rpcs3_patch: ui.checkbox | None = None
+        self.compact_diff: ui.checkbox | None = None
         with ui.column().classes('panel w-full gap-3'):
             with ui.element('div').classes('form-grid'):
                 self.source_field = path_field('Source folder', mode='folder')
@@ -107,6 +115,7 @@ class PackerPage:
                         field.on_value_change(self.invalidate_preview)
                         self.reference_fields.append(field)
             if not standalone:
+                self.compact_diff = ui.checkbox('Compact TSS diff (use original reference archives)', on_change=self.invalidate_preview)
                 self.rpcs3_patch = ui.checkbox('Generate RPCS3 startup patch (NPUB31347 02.11)')
                 self.rpcs3_patch.set_visibility(False)
                 self.output_field.on_value_change(self.update_patch_option)
@@ -135,8 +144,9 @@ class PackerPage:
         self.render_preview()
 
     def update_pack_buttons(self) -> None:
-        for button in self.pack_buttons.values():
-            button.set_enabled(self.source is not None)
+        compact_diff = self.compact_diff is not None and self.compact_diff.value
+        for name, button in self.pack_buttons.items():
+            button.set_enabled(self.source is not None and (name != 'PAC' or not compact_diff))
 
     def update_patch_option(self) -> None:
         assert self.rpcs3_patch is not None
@@ -156,6 +166,7 @@ class PackerPage:
     async def preview(self) -> None:
         source_value = self.source_field.value
         reference_values = self.reference_values()
+        compact_diff = self.compact_diff is not None and self.compact_diff.value
         try:
             path = local_path(source_value)
             reference_dirs = tuple(local_path(value) for value in reference_values if value)
@@ -169,11 +180,16 @@ class PackerPage:
                 source = scan_directory_as_fhm_source(path)
                 return source, preview_directory_fhm_info(source)
             source = load_tss_pack_source(path)
+            if compact_diff:
+                compact, dates = prepare_compact_tss(source, reference_dirs, report)
+                return source, preview_tss_pack_info(compact, dates=dates)
             dates = load_pack_dates(reference_dirs, report)
             return source, preview_tss_pack_info(source, dates=dates)
 
         result = await self.tasks.run('Previewing FHM' if self.standalone else 'Previewing PAC and TSS', read)
         if result is None or source_value != self.source_field.value or reference_values != self.reference_values():
+            return
+        if self.compact_diff is not None and compact_diff != self.compact_diff.value:
             return
         self.source, self.info = result
         if self.standalone:
@@ -185,7 +201,10 @@ class PackerPage:
         if not self.output_field.value:
             self.output_field.set_value(str(self.default_target))
         self.update_pack_buttons()
-        self.status.set_text(f'Loaded {path}')
+        status = f'Loaded {path}'
+        if compact_diff:
+            status += f' · {self.info.pac_info.root_count:,} of {len(self.source.archive_source.roots):,} FHM roots selected'
+        self.status.set_text(status)
         self.render_preview()
 
     def render_preview(self) -> None:
@@ -306,6 +325,7 @@ class PackerPage:
         output_value = self.output_field.value
         reference_values = self.reference_values()
         write_patch = format_name == 'TSS' and self.rpcs3_patch is not None and self.rpcs3_patch.value
+        compact_diff = self.compact_diff is not None and self.compact_diff.value
         try:
             target = local_path(output_value) if self.standalone else archive_output_path(output_value, format_name)
             reference_dirs = tuple(local_path(value) for value in reference_values if value)
@@ -328,12 +348,14 @@ class PackerPage:
             return
         if format_name == 'TSS' and self.rpcs3_patch is not None and write_patch != self.rpcs3_patch.value:
             return
+        if self.compact_diff is not None and compact_diff != self.compact_diff.value:
+            return
         pack_source = source.archive_source if format_name == 'PAC' else source
         path = await self.tasks.run(
             f'Packing {format_name}',
             lambda report: pack_archive(
                 format_name, pack_source, target, report, overwrite=target in existing, reference_dirs=reference_dirs,
-                rpcs3_patch=write_patch, overwrite_patch=patch_path in existing,
+                rpcs3_patch=write_patch, overwrite_patch=patch_path in existing, compact_diff=compact_diff,
             ),
         )
         if path is not None:

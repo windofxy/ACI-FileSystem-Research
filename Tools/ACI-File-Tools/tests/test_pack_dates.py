@@ -4,9 +4,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from app.pack_dates import load_pack_dates
+from app.pack_dates import PackDates, load_pack_dates
 from app.pac_builder import pack_directory_to_pac, preview_pac_pack_info
-from app.pac_parser import _DPL_HEADER_STRUCT, _FHM_HEADER_STRUCT, parse_pac_file, parse_tss_file
+from app.pac_parser import (
+    _DPL_HEADER_STRUCT, _FHM_HEADER_STRUCT, get_item_payload, parse_fhm_container, parse_pac_file, parse_tss_file,
+    read_fhm_blob,
+)
 from app.packer import archive_output_path, pack_archive
 from app.rpcs3_slot15 import SLOT_15_PATCH, SLOT_15_TSS
 from app.tss_builder import load_tss_pack_source, pack_directory_to_tss_batch, preview_tss_batch_info
@@ -134,3 +137,51 @@ class PackDatesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, SLOT_15_TSS):
             pack_archive('TSS', source, invalid, None, overwrite=False, rpcs3_patch=True)
         self.assertFalse(invalid.exists())
+
+    def test_compact_diff_keeps_full_changed_roots_and_uses_all_reference_dates(self):
+        root = self.source / '0x00000001'
+        for index, payload in enumerate((b'old!', b'sibling')):
+            item = root / f'{index}.bin'
+            item.write_bytes(payload)
+            item.with_suffix('.metadata.json').write_text(json.dumps({
+                'FHMItemHeader': {'Index': index, 'ItemType': 0},
+                'FHMItemDataHeader': {'Size': len(payload), 'MemoryIndex': 0, 'MemoryType': 0, 'Alignment': 16},
+            }), encoding='utf-8')
+        sidecar = root.with_suffix('.metadata.json')
+        metadata = json.loads(sidecar.read_text(encoding='utf-8'))
+        metadata['FHMHeader']['CPUMemorySize'] = len(b'old!sibling')
+        sidecar.write_text(json.dumps(metadata), encoding='utf-8')
+
+        original = self.reference / 'DATA94.PAC'
+        pack_directory_to_pac(self.source, original, dates=PackDates(2016010107, {}))
+        tss_reference = self.base / 'tss-reference'
+        write_reference(tss_reference / 'original.tss', [(1, 2027123101, False)])
+        target = self.base / 'compact.tss'
+        references = (self.reference, tss_reference)
+        with self.assertRaisesRegex(ValueError, 'No changed FHM roots'):
+            pack_archive('TSS', self.source, target, None, overwrite=False, reference_dirs=references, compact_diff=True)
+        self.assertFalse(target.exists())
+        wrapped_folder = self.base / 'wrapped'
+        wrapped_folder.mkdir()
+        (wrapped_folder / 'NPWR04428_00-0.tss').write_bytes(b'GST444444\r\n' + original.read_bytes())
+        with self.assertRaisesRegex(ValueError, 'No changed FHM roots'):
+            pack_archive('TSS', self.source, target, None, overwrite=False, reference_dirs=(wrapped_folder,), compact_diff=True)
+
+        (root / '0.bin').write_bytes(b'new!')
+        new_root = self.source / '0x00000004'
+        new_root.mkdir()
+        metadata = json.loads((self.source / '0x00000002.metadata.json').read_text(encoding='utf-8'))
+        metadata['FHMHeader'].update(HashID=4, Index=3)
+        new_root.with_suffix('.metadata.json').write_text(json.dumps(metadata), encoding='utf-8')
+
+        pack_archive('TSS', self.source, target, None, overwrite=False, reference_dirs=references, compact_diff=True)
+        tss = parse_tss_file(target)
+        pac = tss.pac_file
+        changed, added = pac.fhm_headers
+        self.assertEqual([changed.hash_id, added.hash_id], [1, 4])
+        self.assertEqual([changed.date_raw, added.date_raw], [2028010101, load_pack_dates().current])
+        self.assertEqual(changed.data_offset, _DPL_HEADER_STRUCT.size + pac.header.size)
+        self.assertEqual(added.data_offset, changed.data_offset + changed.disk_size)
+        self.assertEqual(target.stat().st_size, tss.inner_offset + added.data_offset + added.disk_size)
+        blob = read_fhm_blob(pac, changed)
+        self.assertEqual([get_item_payload(blob, item) for item in parse_fhm_container(blob).items], [b'new!', b'sibling'])

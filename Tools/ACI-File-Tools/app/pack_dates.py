@@ -3,9 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable, Iterator
 
-from app.pac_parser import parse_pac_file, parse_tss_file
+from app.pac_parser import PACFile, parse_pac_file, parse_tss_file
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,10 +34,26 @@ def load_pack_dates(
     reference_dir: str | Path | tuple[Path, ...] | None = None,
     progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> PackDates:
+    return pack_dates_from_archives(iter_pack_reference_archives(reference_dir, progress_callback))
+
+
+def pack_dates_from_archives(archives: Iterable[PACFile]) -> PackDates:
     current = _date_raw(date.today())
     references: dict[int, tuple[int, Path]] = {}
+    for archive in archives:
+        for header in archive.fhm_headers:
+            previous = references.get(header.hash_id)
+            if previous is None or header.date_raw > previous[0]:
+                references[header.hash_id] = (header.date_raw, archive.path)
+    return PackDates(current, references)
+
+
+def iter_pack_reference_archives(
+    reference_dir: str | Path | tuple[Path, ...] | None,
+    progress_callback: Callable[[int, int, str], None] | None = None,
+) -> Iterator[PACFile]:
     if reference_dir is None:
-        return PackDates(current, references)
+        return
 
     directories = reference_dir if isinstance(reference_dir, tuple) else (Path(reference_dir),)
     archives: set[Path] = set()
@@ -62,11 +78,7 @@ def load_pack_dates(
                 archive = parse_pac_file(path)
         except (OSError, ValueError) as error:
             raise ValueError(f'Could not read reference archive {path}\n{error}') from error
-        for header in archive.fhm_headers:
-            previous = references.get(header.hash_id)
-            if previous is None or header.date_raw > previous[0]:
-                references[header.hash_id] = (header.date_raw, path)
-    return PackDates(current, references)
+        yield archive
 
 
 def _date_raw(day: date) -> int:

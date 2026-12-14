@@ -114,6 +114,7 @@ class PACArchiveSource:
     total_container_count: int
     warnings: list[PACPackWarning]
     archive_metadata: dict[str, object] | None = None
+    compact_layout: bool = False
 
 
 @dataclass(slots=True)
@@ -420,6 +421,11 @@ def _build_archive_info(
             root_info.data_offset = 0
             root_infos.append(root_info)
             continue
+        if source.compact_layout:
+            root_info.data_offset = data_end
+            data_end += root_info.disk_size
+            root_infos.append(root_info)
+            continue
 
         original_data_offset = _require_int(
             source_root.root_header_metadata,
@@ -442,7 +448,9 @@ def _build_archive_info(
         previous_original_end = original_data_offset + original_disk_size
         root_infos.append(root_info)
 
-    output_size, tail_padding_size, tail_padding_bytes = _compute_output_size_with_tail_padding(source, data_end)
+    output_size, tail_padding_size, tail_padding_bytes = (
+        (data_end, 0, None) if source.compact_layout else _compute_output_size_with_tail_padding(source, data_end)
+    )
     return BuiltPACInfo(
         source_root=source.source_dir,
         mode=source.mode,
@@ -634,7 +642,8 @@ def _build_archive_bytes(built_roots: list[_BuiltRoot], info: BuiltPACInfo, arch
             data_cursor = payload_offset + block.disk_size
 
     _apply_tail_padding_bytes(pac_bytes, info)
-    _apply_padding_regions(pac_bytes, archive_source, built_roots)
+    if not archive_source.compact_layout:
+        _apply_padding_regions(pac_bytes, archive_source, built_roots)
     return bytes(pac_bytes)
 
 

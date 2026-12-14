@@ -155,6 +155,7 @@ class PACFile:
     file_size: int
     header: DPLHeader
     fhm_headers: list[FHMHeader]
+    base_offset: int = 0
 
 
 @dataclass(slots=True)
@@ -357,8 +358,8 @@ def read_fhm_blob_with_compression_headers(
     compression_headers: list[DPLCompressionHeader] = []
 
     with pac_file.path.open("rb") as stream:
-        stream.seek(header.data_offset)
-        data_end = header.data_offset + header.disk_size
+        stream.seek(pac_file.base_offset + header.data_offset)
+        data_end = stream.tell() + header.disk_size
         output_offset = 0
 
         while output_offset < header.memory_size:
@@ -796,7 +797,7 @@ def _parse_pac_bytes(raw: bytes, pac_path: Path, base_offset: int = 0) -> PACFil
             )
         )
 
-    return PACFile(pac_path, file_size, header, fhm_headers)
+    return PACFile(pac_path, file_size, header, fhm_headers, base_offset)
 
 
 def _locate_tss_dpl_offset(raw: bytes) -> int:
