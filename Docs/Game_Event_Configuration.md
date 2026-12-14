@@ -68,6 +68,12 @@
 
 在同一隔离 RPCS3 副本中，模拟 PSN 下逐一测试索引 `0–4`。五组都在原地区菜单槽之后完整读取 132,717,169 字节，槽 `15` 挂载均返回 `0`。来自 `DATA01.PAC` 和 `DATA94.PAC` 的 14 个同哈希原版候选全部注册后，再次调用游戏原版 `sub_7A6124`，五组的 14 项查找均选中槽 `15`。
 
+### RPCS3 正常启动时的内存需求
+
+Operation Eternal Liberation 的正常启动日志确认补丁已生效，区域 `0` 按 `0 → 5 → 6 → 15` 请求。槽 `15` 的长度探测返回 132,717,169 字节。随后游戏申请 `0x7EA0000` 字节（126.63 MiB）的整包缓冲，当时只剩 `0x49D4000` 字节（73.83 MiB），分配返回 `CELL_ENOMEM`。后续读取调用的缓冲地址为 `0`，因此本地 TSS 的 `Serving` 日志只能证明找到了文件。`target/DATA15.PAC` 的 `CELL_ENOENT` 来自另一条 PAC 文件探测，后续仍会请求槽 `15`。[RPCS3 内存分配实现](https://github.com/RPCS3/rpcs3/blob/2893b42a/rpcs3/Emu/Cell/lv2/sys_memory.cpp#L130-L147)
+
+在 RPCS3 的 `NPUB31347` 游戏专用配置 `portable/config/custom_configs/config_NPUB31347.yml` 中，将 `Core` 下的 `Debug Console Mode` 设为 `true` 后重启游戏。隔离副本上的同版本验证中，单独启用此项将游戏报告的用户内存从 213 MiB 提高至 405 MiB。区域 `0–4` 均完整读取并挂载了同一个槽 `15` 差分包，各组的 14 个变更根均覆盖了各自的原版候选。单独启用 `DECR memory layout` 的对照测试仍报告 213 MiB。[RPCS3 配置定义](https://github.com/RPCS3/rpcs3/blob/2893b42a/rpcs3/Emu/system_config.h#L68-L74)
+
 ### 全槽请求的触发条件
 
 `sub_3ABDA8` 在收到 `a2 = -3` 的阶段回调时检查对象 `+0x20` 的模式值。模式值为 `2` 时跳过置位，其余模式在 `0x3ABE4C` 将全局字节 `0xF63FFC` 置为 `1`。`sub_238F14` 的状态 `0` 在 `0x239054–0x239060` 读取该标志，仅在标志非零时启动本轮检查。退出本轮检查时，`0x23901C` 清除该标志。
