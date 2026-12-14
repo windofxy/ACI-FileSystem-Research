@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import fields
+from dataclasses import fields, replace
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,6 +12,7 @@ from app.fhm_builder import flatten_built_items, pack_directory_to_fhm, preview_
 from app.pack_dates import load_pack_dates
 from app.pac_builder import pack_directory_to_pac
 from app.pac_parser import format_ace_date_rev, format_memory_type
+from app.rpcs3_slot15 import SLOT_15_PATCH, slot_15_patch_path
 from app.tss_builder import load_tss_pack_source, pack_directory_to_tss, preview_tss_pack_info
 from app.ui_common import OUTPUT_DIR, EntryTable, Tasks, bytes_label, columns, confirm, key_values, local_path, metrics, path_field, show_error
 
@@ -30,23 +31,56 @@ def archive_output_path(value: str, format_name: str) -> Path:
 
 def pack_archive(
     format_name: str, source, target: Path, report, *, overwrite: bool, reference_dirs: tuple[Path, ...] = (),
+    rpcs3_patch: bool = False, overwrite_patch: bool = False,
 ) -> Path:
+    if rpcs3_patch and format_name != 'TSS':
+        raise ValueError('The RPCS3 startup patch requires a TSS output.')
+    patch_path = slot_15_patch_path(target) if rpcs3_patch else None
     dates = load_pack_dates(reference_dirs, report) if format_name in ('PAC', 'TSS') else None
     target.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix='.aci-pack-', dir=target.parent) as staging:
-        staged_file = Path(staging) / target.name
+        work = Path(staging)
+        staged_file = work / target.name
         if format_name == 'TSS':
-            pack_directory_to_tss(source, staged_file, report, dates=dates)
+            tss_source = source
+            if patch_path is not None:
+                if isinstance(tss_source, (str, Path)):
+                    tss_source = load_tss_pack_source(tss_source)
+                tss_source = replace(tss_source, wrapper_bytes=b'')
+            pack_directory_to_tss(tss_source, staged_file, report, dates=dates)
         elif format_name == 'PAC':
             pack_directory_to_pac(source, staged_file, report, dates=dates)
         else:
             pack_directory_to_fhm(source, staged_file)
 
-        if target.is_dir():
-            raise IsADirectoryError(f'Output path is a directory: {target}')
-        if target.exists() and not overwrite:
-            raise FileExistsError(f'Output file already exists: {target}')
-        staged_file.replace(target)
+        outputs = [(target, overwrite)]
+        if patch_path is not None:
+            outputs.append((patch_path, overwrite_patch))
+        for path, may_overwrite in outputs:
+            if path.is_dir():
+                raise IsADirectoryError(f'Output path is a directory: {path}')
+            if path.exists() and not may_overwrite:
+                raise FileExistsError(f'Output file already exists: {path}')
+
+        if patch_path is None:
+            staged_file.replace(target)
+        else:
+            staged_patch = work / patch_path.name
+            staged_patch.write_text(SLOT_15_PATCH, encoding='utf-8')
+            previous_patch = work / 'previous-rpcs3.yml'
+            if patch_path.exists():
+                patch_path.replace(previous_patch)
+            patch_published = False
+            try:
+                staged_patch.replace(patch_path)
+                patch_published = True
+                staged_file.replace(target)
+            except OSError:
+                if previous_patch.exists():
+                    previous_patch.replace(patch_path)
+                elif patch_published:
+                    patch_path.unlink()
+                raise
     return target
 
 
@@ -58,6 +92,7 @@ class PackerPage:
         self.info = None
         self.default_target: Path | None = None
         self.reference_fields: list[ui.input] = []
+        self.rpcs3_patch: ui.checkbox | None = None
         with ui.column().classes('panel w-full gap-3'):
             with ui.element('div').classes('form-grid'):
                 self.source_field = path_field('Source folder', mode='folder')
@@ -71,6 +106,10 @@ class PackerPage:
                         field.on('keydown.enter', self.preview)
                         field.on_value_change(self.invalidate_preview)
                         self.reference_fields.append(field)
+            if not standalone:
+                self.rpcs3_patch = ui.checkbox('Generate RPCS3 startup patch (NPUB31347 02.11)')
+                self.rpcs3_patch.set_visibility(False)
+                self.output_field.on_value_change(self.update_patch_option)
             with ui.row().classes('w-full items-center gap-3'):
                 ui.button('Preview', icon='manage_search', on_click=self.preview).props('outline')
                 self.pack_buttons = {
@@ -98,6 +137,18 @@ class PackerPage:
     def update_pack_buttons(self) -> None:
         for button in self.pack_buttons.values():
             button.set_enabled(self.source is not None)
+
+    def update_patch_option(self) -> None:
+        assert self.rpcs3_patch is not None
+        try:
+            slot_15_patch_path(archive_output_path(self.output_field.value, 'TSS'))
+        except ValueError:
+            visible = False
+        else:
+            visible = True
+        self.rpcs3_patch.set_visibility(visible)
+        if not visible:
+            self.rpcs3_patch.set_value(False)
 
     def reference_values(self) -> tuple[str, ...]:
         return tuple((field.value or '').strip() for field in self.reference_fields)
@@ -254,28 +305,37 @@ class PackerPage:
             return
         output_value = self.output_field.value
         reference_values = self.reference_values()
+        write_patch = format_name == 'TSS' and self.rpcs3_patch is not None and self.rpcs3_patch.value
         try:
             target = local_path(output_value) if self.standalone else archive_output_path(output_value, format_name)
             reference_dirs = tuple(local_path(value) for value in reference_values if value)
+            patch_path = slot_15_patch_path(target) if write_patch else None
         except ValueError as error:
             show_error('Pack output', str(error))
             return
-        if target.is_dir():
-            show_error('Pack output', 'Enter the output file path including its file name.')
-            return
+        outputs = (target, patch_path) if patch_path is not None else (target,)
+        for path in outputs:
+            if path.is_dir():
+                show_error('Pack output', f'The output file path is a directory ({path}).')
+                return
         if format_name == 'FHM' and target.resolve().is_relative_to(source.path.resolve()):
             show_error('Pack output', 'Choose an output file outside the source folder.')
             return
-        existing = target.exists()
-        if existing and not await confirm('Overwrite existing file?', str(target), 'Overwrite'):
+        existing = {path for path in outputs if path.exists()}
+        if existing and not await confirm('Overwrite existing output?', '\n'.join(map(str, sorted(existing))), 'Overwrite'):
             return
         if source is not self.source or output_value != self.output_field.value or reference_values != self.reference_values():
+            return
+        if format_name == 'TSS' and self.rpcs3_patch is not None and write_patch != self.rpcs3_patch.value:
             return
         pack_source = source.archive_source if format_name == 'PAC' else source
         path = await self.tasks.run(
             f'Packing {format_name}',
-            lambda report: pack_archive(format_name, pack_source, target, report, overwrite=existing, reference_dirs=reference_dirs),
+            lambda report: pack_archive(
+                format_name, pack_source, target, report, overwrite=target in existing, reference_dirs=reference_dirs,
+                rpcs3_patch=write_patch, overwrite_patch=patch_path in existing,
+            ),
         )
         if path is not None:
-            self.status.set_text(f'Packed {path}')
+            self.status.set_text(f'Packed {path}' + (f' · Patch {patch_path}' if patch_path is not None else ''))
             ui.notify(f'Packed {path.name}.', type='positive')

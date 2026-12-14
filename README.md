@@ -22,6 +22,8 @@ For PAC and TSS rebuilds, keep the exported `*.metadata.json` files alongside th
 
 **PAC/TSS Packer** previews one exported archive folder. Enter a file path in **Output path**, then click **Pack PAC** or **Pack TSS** to write one file with the selected extension. For example, `C:\output\custom.pac` produces `custom.tss` in the same location when you click **Pack TSS**. To rebuild a package from a group of exported TSS packages, select that package's source folder.
 
+For output named `NPWR04428_00-15.tss`, **Generate RPCS3 startup patch (NPUB31347 02.11)** also writes `NPWR04428_00-15.rpcs3.patch.yml`. Place the TSS in `portable/tss`, import the YAML in RPCS3's Patch Manager, and enable **ACI File Tools - Load TSS slot 15 after the regional menu slot**. [Slot 15 patch and verification](Docs/Game_Event_Configuration.md#启动阶段追加槽-15)
+
 The optional **PAC reference folder** and **TSS reference folder** both contribute to either output. The packer scans DPL-format `.pac` and `.tss` files in those folders and their subfolders. Each output root uses one calendar day after the newest dated reference with the same `HashID`, or the local build date when no dated match exists. The preview shows the date that will be written.
 
 **Fonts** includes UIFONT View for inspecting glyphs and NUT atlases, and UIFONT Create for standalone atlas generation and template-based UIFONT, UITX and NUT rebuilds. Keep the template's sibling assets in their exported directory tree. The app bundles Microsoft DirectXTex's `texconv.exe` for DXT5 conversion. [DirectXTex license](Tools/ACI-File-Tools/thirdparty/DirectXTex-LICENSE.txt)

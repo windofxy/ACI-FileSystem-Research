@@ -8,6 +8,7 @@ from app.pack_dates import load_pack_dates
 from app.pac_builder import pack_directory_to_pac, preview_pac_pack_info
 from app.pac_parser import _DPL_HEADER_STRUCT, _FHM_HEADER_STRUCT, parse_pac_file, parse_tss_file
 from app.packer import archive_output_path, pack_archive
+from app.rpcs3_slot15 import SLOT_15_PATCH, SLOT_15_TSS
 from app.tss_builder import load_tss_pack_source, pack_directory_to_tss_batch, preview_tss_batch_info
 
 
@@ -112,3 +113,24 @@ class PackDatesTest(unittest.TestCase):
         self.assertEqual(tss.pac_file.fhm_headers[0].date_raw, 2025010101)
         with self.assertRaisesRegex(ValueError, 'output file path'):
             archive_output_path(str(output.parent), 'TSS')
+
+    def test_slot_15_patch_uses_a_separate_file_and_requires_its_own_overwrite_approval(self):
+        target = self.base / SLOT_15_TSS
+        patch = target.with_suffix('.rpcs3.patch.yml')
+        source = load_tss_pack_source(self.source)
+        patch.write_text('existing patch', encoding='utf-8')
+
+        with self.assertRaises(FileExistsError):
+            pack_archive('TSS', source, target, None, overwrite=False, rpcs3_patch=True)
+        self.assertFalse(target.exists())
+        self.assertEqual(patch.read_text(encoding='utf-8'), 'existing patch')
+
+        pack_archive('TSS', source, target, None, overwrite=False, rpcs3_patch=True, overwrite_patch=True)
+        self.assertEqual(patch.read_text(encoding='utf-8'), SLOT_15_PATCH)
+        self.assertEqual(parse_tss_file(target).inner_offset, 0)
+        self.assertEqual(source.wrapper_bytes, b'GST444444\r\n')
+
+        invalid = self.base / 'NPWR04428_00-14.tss'
+        with self.assertRaisesRegex(ValueError, SLOT_15_TSS):
+            pack_archive('TSS', source, invalid, None, overwrite=False, rpcs3_patch=True)
+        self.assertFalse(invalid.exists())
