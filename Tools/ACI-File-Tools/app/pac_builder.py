@@ -8,6 +8,7 @@ import struct
 from typing import Callable
 import zlib
 
+from app.pack_dates import PackDates, load_pack_dates
 from app.pac_parser import (
     _DPL_COMPRESS_TYPE_DEFLATE,
     _DPL_COMPRESS_TYPE_NONE,
@@ -132,6 +133,7 @@ class BuiltPACRootInfo:
     source_root: Path
     root_metadata_path: Path
     root_hash_id: int
+    date_raw: int
     group_id: int
     is_deleted: bool
     seed: int
@@ -261,9 +263,9 @@ def _load_root_sources(
     return roots
 
 
-def preview_pac_pack_info(source: PACArchiveSource | str | Path) -> BuiltPACInfo:
+def preview_pac_pack_info(source: PACArchiveSource | str | Path, *, dates: PackDates | None = None) -> BuiltPACInfo:
     archive_source = load_pac_pack_source(source) if isinstance(source, (str, Path)) else source
-    built_roots = _build_roots(archive_source, build_compression_blocks=False)
+    built_roots = _build_roots(archive_source, dates or load_pack_dates(), build_compression_blocks=False)
     return _build_archive_info(archive_source, built_roots, None)
 
 
@@ -271,9 +273,11 @@ def pack_directory_to_pac(
     source: PACArchiveSource | str | Path,
     output_path: str | Path,
     progress_callback: Callable[[int, int, str], None] | None = None,
+    *,
+    dates: PackDates | None = None,
 ) -> BuiltPACInfo:
     archive_source = load_pac_pack_source(source) if isinstance(source, (str, Path)) else source
-    built_roots = _build_roots(archive_source, progress_callback=progress_callback)
+    built_roots = _build_roots(archive_source, dates or load_pack_dates(), progress_callback=progress_callback)
     info = _build_archive_info(archive_source, built_roots, Path(output_path))
     pac_bytes = _build_archive_bytes(built_roots, info, archive_source)
     target = Path(output_path)
@@ -288,9 +292,11 @@ def pack_directory_to_pac_bytes(
     source: PACArchiveSource | str | Path,
     output_path: str | Path | None = None,
     progress_callback: Callable[[int, int, str], None] | None = None,
+    *,
+    dates: PackDates | None = None,
 ) -> tuple[bytes, BuiltPACInfo]:
     archive_source = load_pac_pack_source(source) if isinstance(source, (str, Path)) else source
-    built_roots = _build_roots(archive_source, progress_callback=progress_callback)
+    built_roots = _build_roots(archive_source, dates or load_pack_dates(), progress_callback=progress_callback)
     info = _build_archive_info(archive_source, built_roots, Path(output_path) if output_path is not None else None)
     pac_bytes = _build_archive_bytes(built_roots, info, archive_source)
     return pac_bytes, info
@@ -355,6 +361,7 @@ def _load_root_source(root_dir: Path) -> PACPackSource:
 
 def _build_roots(
     source: PACArchiveSource,
+    dates: PackDates,
     progress_callback: Callable[[int, int, str], None] | None = None,
     *,
     build_compression_blocks: bool = True,
@@ -362,6 +369,8 @@ def _build_roots(
     built_roots: list[_BuiltRoot] = []
     total = len(source.roots)
     for index, root_source in enumerate(source.roots, start=1):
+        root_hash_id = _require_int(root_source.root_header_metadata, "HashID", root_source.root_metadata_path)
+        date_raw = dates.for_root(root_hash_id)
         layout = None if root_source.is_deleted else _build_layout(
             root_source.root_container,
             include_payload_bytes=build_compression_blocks,
@@ -373,7 +382,8 @@ def _build_roots(
         info = _build_root_info(
             root_source,
             layout,
-            0,
+            root_hash_id,
+            date_raw,
             use_original_disk_size=not build_compression_blocks,
         )
         built_roots.append(_BuiltRoot(source=root_source, layout=layout, info=info))
@@ -453,17 +463,18 @@ def _build_archive_info(
 def _build_root_info(
     source: PACPackSource,
     layout: _BuildLayout | None,
-    data_offset: int,
+    root_hash_id: int,
+    date_raw: int,
     *,
     use_original_disk_size: bool = False,
 ) -> BuiltPACRootInfo:
     if source.is_deleted:
         header_meta = source.root_header_metadata
-        root_hash_id = _require_int(header_meta, "HashID", source.root_metadata_path)
         return BuiltPACRootInfo(
             source_root=source.root_dir,
             root_metadata_path=source.root_metadata_path,
             root_hash_id=root_hash_id,
+            date_raw=date_raw,
             group_id=_require_int(header_meta, "GroupID", source.root_metadata_path),
             is_deleted=True,
             seed=_require_int(header_meta, "Seed", source.root_metadata_path),
@@ -511,7 +522,6 @@ def _build_root_info(
             0,
         )
 
-    root_hash_id = _require_int(header_meta, "HashID", source.root_metadata_path)
     memory_size = (
         len(layout.root_blob)
         if layout.root_blob is not None
@@ -527,6 +537,7 @@ def _build_root_info(
         source_root=source.root_dir,
         root_metadata_path=source.root_metadata_path,
         root_hash_id=root_hash_id,
+        date_raw=date_raw,
         group_id=_require_int(header_meta, "GroupID", source.root_metadata_path),
         is_deleted=False,
         seed=_require_int(header_meta, "Seed", source.root_metadata_path),
@@ -536,7 +547,7 @@ def _build_root_info(
         metadata_size=layout.metadata_size,
         memory_size=memory_size,
         disk_size=disk_size,
-        data_offset=data_offset,
+        data_offset=0,
         cpu_memory_size=current_header_sizes[0],
         gpu_memory_size=current_header_sizes[1],
         shared_memory_size=current_header_sizes[2],
@@ -570,7 +581,7 @@ def _build_archive_bytes(built_roots: list[_BuiltRoot], info: BuiltPACInfo, arch
             directory_cursor,
             b"FHM\x01",
             _require_int(header_meta, "VersionRaw", root_source.root_metadata_path),
-            _require_int(header_meta, "DateRaw", root_source.root_metadata_path),
+            root_info.date_raw,
             len(root_info.ranges),
             root_info.metadata_size,
             root_info.memory_size,
@@ -633,7 +644,7 @@ def _archive_version_date(built_roots: list[_BuiltRoot]) -> tuple[int, int]:
     source = built_roots[0].source
     return (
         _require_int(source.root_header_metadata, "VersionRaw", source.root_metadata_path),
-        _require_int(source.root_header_metadata, "DateRaw", source.root_metadata_path),
+        built_roots[0].info.date_raw,
     )
 
 
@@ -1177,6 +1188,11 @@ def _validate_packed_pac(path: Path, built_roots: list[_BuiltRoot]) -> None:
 
     for index, built_root in enumerate(built_roots):
         parsed_header = parsed.fhm_headers[index]
+        if parsed_header.date_raw != built_root.info.date_raw:
+            raise ValueError(
+                f"Packed PAC validation failed for root 0x{built_root.info.root_hash_id:08X} "
+                f"(expected DateRaw {built_root.info.date_raw}, found {parsed_header.date_raw})."
+            )
         if built_root.info.is_deleted:
             if not parsed_header.is_deleted:
                 raise ValueError(

@@ -8,24 +8,28 @@ from nicegui import ui
 
 from app.archive_workspace import hash_label
 from app.fhm_builder import flatten_built_items, pack_directory_to_fhm, preview_directory_fhm_info, scan_directory_as_fhm_source
+from app.pack_dates import load_pack_dates
 from app.pac_builder import load_pac_pack_source, pack_directory_to_pac, preview_pac_pack_info
-from app.pac_parser import format_memory_type
+from app.pac_parser import format_ace_date_rev, format_memory_type
 from app.tss_builder import load_tss_batch_source, pack_directory_to_tss_batch, preview_tss_batch_info, suggest_tss_output_path
 from app.ui_common import OUTPUT_DIR, EntryTable, Tasks, bytes_label, columns, confirm, key_values, local_path, metrics, path_field, show_error
 
 
-def pack_archive(format_name: str, source, target: Path, report, *, overwrite: bool) -> list[Path]:
+def pack_archive(
+    format_name: str, source, target: Path, report, *, overwrite: bool, reference_dir: Path | None = None,
+) -> list[Path]:
+    dates = load_pack_dates(reference_dir, report) if format_name in ('PAC', 'TSS') else None
     output_dir = target if format_name == 'TSS' else target.parent
     output_dir.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix='.aci-pack-', dir=output_dir) as staging:
         work = Path(staging)
         if format_name == 'TSS':
-            infos = pack_directory_to_tss_batch(source, work, report)
+            infos = pack_directory_to_tss_batch(source, work, report, dates=dates)
             names = [info.output_path.name for info in infos]
         else:
             name = target.name
             if format_name == 'PAC':
-                pack_directory_to_pac(source, work / name, report)
+                pack_directory_to_pac(source, work / name, report, dates=dates)
             else:
                 pack_directory_to_fhm(source, work / name)
             names = [name]
@@ -48,6 +52,7 @@ class PackerPage:
         self.source = None
         self.info = None
         self.default_target: Path | None = None
+        self.reference_field: ui.input | None = None
         with ui.column().classes('panel w-full gap-3'):
             with ui.element('div').classes('form-grid'):
                 self.source_field = path_field('Source folder', mode='folder')
@@ -57,6 +62,10 @@ class PackerPage:
                     suffix='' if format_name == 'TSS' else f'.{format_name.lower()}',
                     start=OUTPUT_DIR,
                 )
+            if format_name in ('PAC', 'TSS'):
+                self.reference_field = path_field('PAC/TSS reference folder (optional)', mode='folder')
+                self.reference_field.on('keydown.enter', self.preview)
+                self.reference_field.on_value_change(self.invalidate_preview)
             with ui.row().classes('w-full items-center gap-3'):
                 ui.button('Preview', icon='manage_search', on_click=self.preview).props('outline')
                 self.pack_button = ui.button(f'Pack {format_name}', icon='inventory_2', on_click=self.pack).props('unelevated')
@@ -68,16 +77,25 @@ class PackerPage:
         self.render_preview()
 
     def change_source(self) -> None:
+        self.invalidate_preview()
+        if self.default_target is not None and self.output_field.value == str(self.default_target):
+            self.output_field.set_value('')
+
+    def invalidate_preview(self) -> None:
         self.source = self.info = None
         self.pack_button.disable()
         self.status.set_text('Load the source preview before packing.')
-        if self.default_target is not None and self.output_field.value == str(self.default_target):
-            self.output_field.set_value('')
         self.render_preview()
 
+    def reference_value(self) -> str:
+        return (self.reference_field.value or '').strip() if self.reference_field is not None else ''
+
     async def preview(self) -> None:
+        source_value = self.source_field.value
+        reference_value = self.reference_value()
         try:
-            path = local_path(self.source_field.value)
+            path = local_path(source_value)
+            reference_dir = local_path(reference_value) if reference_value else None
         except ValueError as error:
             show_error('Load packer source', str(error))
             return
@@ -87,14 +105,15 @@ class PackerPage:
             if self.format == 'FHM':
                 source = scan_directory_as_fhm_source(path)
                 return source, preview_directory_fhm_info(source)
+            dates = load_pack_dates(reference_dir, report)
             if self.format == 'TSS':
                 source = load_tss_batch_source(path)
-                return source, preview_tss_batch_info(source)
+                return source, preview_tss_batch_info(source, dates=dates)
             source = load_pac_pack_source(path, report)
-            return source, preview_pac_pack_info(source)
+            return source, preview_pac_pack_info(source, dates=dates)
 
         result = await self.tasks.run(f'Previewing {self.format}', read)
-        if result is None or not self.source_field.value or path != local_path(self.source_field.value):
+        if result is None or source_value != self.source_field.value or reference_value != self.reference_value():
             return
         self.source, self.info = result
         if self.format == 'TSS':
@@ -179,6 +198,7 @@ class PackerPage:
                     root = info.roots[index]
                     key_values((
                         ('HashID', hash_label(root.root_hash_id)), ('Group ID', root.group_id),
+                        ('Build date', format_ace_date_rev(root.date_raw)),
                         ('Seed', root.seed), ('Containers', root.total_container_count),
                         ('CPU', bytes_label(root.cpu_memory_size)), ('GPU', bytes_label(root.gpu_memory_size)),
                         ('Shared', bytes_label(root.shared_memory_size)), ('Data offset', hex(root.data_offset)),
@@ -196,10 +216,14 @@ class PackerPage:
 
             with ui.column().classes('panel min-w-0 gap-3'):
                 ui.label('Root preview').classes('panel-title')
-                table = EntryTable((('hash', 'HashID'), ('group', 'Group'), ('files', 'Files'), ('memory', 'Memory'), ('state', 'State')), select_root)
+                table = EntryTable(
+                    (('hash', 'HashID'), ('group', 'Group'), ('date', 'Build date'), ('files', 'Files'),
+                     ('memory', 'Memory'), ('state', 'State')), select_root,
+                )
                 table.replace([
                     dict(id=index, hash=hash_label(root.root_hash_id), group=root.group_id, files=root.total_file_count,
-                         memory=bytes_label(root.memory_size), state='Deleted' if root.is_deleted else 'Active')
+                         date=format_ace_date_rev(root.date_raw), memory=bytes_label(root.memory_size),
+                         state='Deleted' if root.is_deleted else 'Active')
                     for index, root in enumerate(info.roots)
                 ])
             with ui.column().classes('panel min-w-0'):
@@ -247,6 +271,8 @@ class PackerPage:
             return
         try:
             target = local_path(self.output_field.value)
+            reference_value = self.reference_value()
+            reference_dir = local_path(reference_value) if reference_value else None
         except ValueError as error:
             show_error('Pack output', str(error))
             return
@@ -260,9 +286,11 @@ class PackerPage:
         existing = [str(path) for path in outputs if path.exists()]
         if existing and not await confirm('Overwrite existing files?', '\n'.join(existing[:10]), 'Overwrite'):
             return
+        if source is not self.source or reference_value != self.reference_value():
+            return
         paths = await self.tasks.run(
             f'Packing {self.format}',
-            lambda report: pack_archive(self.format, source, target, report, overwrite=bool(existing)),
+            lambda report: pack_archive(self.format, source, target, report, overwrite=bool(existing), reference_dir=reference_dir),
         )
         if paths is not None:
             self.status.set_text(f'Packed {paths[0]}' if len(paths) == 1 else f'Packed {len(paths):,} files in {target}')

@@ -18,6 +18,8 @@ Use `run_with_console.bat` to see startup and operation logs. To open the same i
 
 For PAC and TSS rebuilds, keep the exported `*.metadata.json` files alongside their folders and payloads. FHM Packer takes a regular folder tree and builds files and nested folders into a standalone FHM.
 
+PAC Packer and TSS Packer have an optional **PAC/TSS reference folder**. The packers scan DPL-format `.pac` archives and `.tss` packages in that folder and its subfolders. For each output FHM root, they set the date to one calendar day after the newest reference root with the same `HashID`. Roots without a dated match use the local date at packing time. The date appears in the build preview and is written to the output archive.
+
 **Fonts** includes UIFONT View for inspecting glyphs and NUT atlases, and UIFONT Create for standalone atlas generation and template-based UIFONT, UITX and NUT rebuilds. Keep the template's sibling assets in their exported directory tree. The app bundles Microsoft DirectXTex's `texconv.exe` for DXT5 conversion. [DirectXTex license](Tools/ACI-File-Tools/thirdparty/DirectXTex-LICENSE.txt)
 
 **Text** includes ACT viewing, JSON and ParaTranz conversion, batch translation with UTF-16BE charset exports, and ACETable viewing, editing and LVST export.

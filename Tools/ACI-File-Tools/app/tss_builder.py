@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 from typing import Callable
 
+from app.pack_dates import PackDates, load_pack_dates
 from app.pac_builder import (
     BuiltPACInfo,
     PACArchiveSource,
@@ -114,10 +115,10 @@ def load_tss_batch_source(path: str | Path) -> TSSBatchSource:
     )
 
 
-def preview_tss_pack_info(source: TSSPackSource | str | Path) -> BuiltTSSInfo:
+def preview_tss_pack_info(source: TSSPackSource | str | Path, *, dates: PackDates | None = None) -> BuiltTSSInfo:
     pack_source = load_tss_pack_source(source) if isinstance(source, (str, Path)) else source
     try:
-        pac_info = preview_pac_pack_info(pack_source.archive_source)
+        pac_info = preview_pac_pack_info(pack_source.archive_source, dates=dates)
     except Exception as exc:  # noqa: BLE001
         raise ValueError(f"{pack_source.tss_name}: {exc}") from exc
     return BuiltTSSInfo(
@@ -135,6 +136,8 @@ def pack_directory_to_tss(
     source: TSSPackSource | str | Path,
     output_path: str | Path,
     progress_callback: Callable[[int, int, str], None] | None = None,
+    *,
+    dates: PackDates | None = None,
 ) -> BuiltTSSInfo:
     pack_source = load_tss_pack_source(source) if isinstance(source, (str, Path)) else source
     try:
@@ -142,6 +145,7 @@ def pack_directory_to_tss(
             pack_source.archive_source,
             output_path=None,
             progress_callback=progress_callback,
+            dates=dates,
         )
     except Exception as exc:  # noqa: BLE001
         raise ValueError(f"{pack_source.tss_name}: {exc}") from exc
@@ -170,17 +174,21 @@ def suggest_tss_output_path(source: TSSPackSource | str | Path, output_dir: str 
     return base_dir / f"{pack_source.tss_name}.tss"
 
 
-def preview_tss_batch_info(source: TSSBatchSource | str | Path) -> list[BuiltTSSInfo]:
+def preview_tss_batch_info(source: TSSBatchSource | str | Path, *, dates: PackDates | None = None) -> list[BuiltTSSInfo]:
     batch_source = load_tss_batch_source(source) if isinstance(source, (str, Path)) else source
-    return [preview_tss_pack_info(package) for package in batch_source.packages]
+    build_dates = dates or load_pack_dates()
+    return [preview_tss_pack_info(package, dates=build_dates) for package in batch_source.packages]
 
 
 def pack_directory_to_tss_batch(
     source: TSSBatchSource | str | Path,
     output_dir: str | Path,
     progress_callback: Callable[[int, int, str], None] | None = None,
+    *,
+    dates: PackDates | None = None,
 ) -> list[BuiltTSSInfo]:
     batch_source = load_tss_batch_source(source) if isinstance(source, (str, Path)) else source
+    build_dates = dates or load_pack_dates()
     target_dir = Path(output_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
 
@@ -193,6 +201,7 @@ def pack_directory_to_tss_batch(
             pack_directory_to_tss(
                 package,
                 target_dir / f"{package.tss_name}.tss",
+                dates=build_dates,
             )
         )
         if progress_callback is not None:

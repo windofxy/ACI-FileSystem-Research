@@ -1,0 +1,89 @@
+from datetime import date
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from app.pack_dates import load_pack_dates
+from app.pac_builder import pack_directory_to_pac, preview_pac_pack_info
+from app.pac_parser import _DPL_HEADER_STRUCT, _FHM_HEADER_STRUCT, parse_pac_file, parse_tss_file
+from app.tss_builder import pack_directory_to_tss_batch, preview_tss_batch_info
+
+
+def write_reference(path, headers, *, wrapper=b''):
+    directory = b''.join(
+        _FHM_HEADER_STRUCT.pack(b'FHM\x01', 20101010, raw, *([0] * 12), hash_id, 0, deleted, 0)
+        for hash_id, raw, deleted in headers
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(wrapper + _DPL_HEADER_STRUCT.pack(b'DPL\x01', 20101010, 0, len(headers), len(directory)) + directory)
+
+
+def write_source(path):
+    path.mkdir(parents=True)
+    for index, (hash_id, deleted) in enumerate(((1, False), (2, False), (3, True))):
+        root = path / f'0x{hash_id:08X}'
+        if not deleted:
+            root.mkdir()
+        metadata = {'FHMHeader': {
+            'Index': index, 'VersionRaw': 20101010, 'DateRaw': 2016010107, 'IsDeleted': deleted,
+            'HashID': hash_id, 'GroupID': index, 'Seed': 0, 'FHMTableSize': 4, 'MemorySize': 4,
+            'CPUMemorySize': 4, 'GPUMemorySize': 0, 'SharedMemorySize': 0,
+            'CPUAlignment': 16, 'GPUAlignment': 0, 'SharedAlignment': 0,
+            'DataOffset': 4096 * (index + 1), 'DiskSize': 20,
+        }}
+        root.with_suffix('.metadata.json').write_text(json.dumps(metadata), encoding='utf-8')
+
+
+class PackDatesTest(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.base = Path(directory.name)
+        self.reference = self.base / 'references'
+        self.source = self.base / 'unpacked' / 'NPWR04428_00-0'
+        write_source(self.source)
+
+    def test_publish_current_date_without_a_reference(self):
+        today = date.today()
+        expected = today.year * 1_000_000 + today.month * 10_000 + today.day * 100 + 1
+        target = self.base / 'out.pac'
+        pack_directory_to_pac(self.source, target)
+        archive = parse_pac_file(target)
+        self.assertEqual(archive.header.date_raw, expected)
+        self.assertEqual([header.date_raw for header in archive.fhm_headers], [expected] * 3)
+        source = json.loads((self.source / '0x00000001.metadata.json').read_text())
+        self.assertEqual(source['FHMHeader']['DateRaw'], 2016010107)
+
+    def test_pac_and_tss_use_the_latest_date_per_hash_across_reference_archives(self):
+        write_reference(self.reference / 'DATA00.PAC', [(1, 2023123107, False), (3, 2024123107, False)])
+        write_reference(self.reference / 'nested' / 'NPWR04428_00-0.tss', [(1, 2024022899, True), (3, 2024010114, False)],
+                        wrapper=b'GST444444\r\n')
+        (self.reference / 'DATA99.PAC').write_bytes(b'region marker')
+        (self.reference / 'nested' / 'DATA10.PAC').write_bytes(b'CPK ')
+        dates = load_pack_dates(self.reference)
+        expected = [2024022901, dates.current, 2025010101]
+
+        pac = self.base / 'out.pac'
+        self.assertEqual([root.date_raw for root in preview_pac_pack_info(self.source, dates=dates).roots], expected)
+        pack_directory_to_pac(self.source, pac, dates=dates)
+        self.assertEqual([header.date_raw for header in parse_pac_file(pac).fhm_headers], expected)
+
+        write_source(self.source.with_name('NPWR04428_00-5'))
+        self.assertEqual([[r.date_raw for r in info.pac_info.roots] for info in preview_tss_batch_info(self.source.parent, dates=dates)],
+                         [expected, expected])
+        outputs = pack_directory_to_tss_batch(self.source.parent, self.base / 'tss', dates=dates)
+        self.assertEqual(len(outputs), 2)
+        for index, output in enumerate(outputs):
+            tss = parse_tss_file(output.output_path)
+            self.assertEqual(tss.inner_offset, 11 if index == 0 else 0)
+            self.assertEqual([header.date_raw for header in tss.pac_file.fhm_headers], expected)
+            self.assertTrue(tss.pac_file.fhm_headers[2].is_deleted)
+
+    def test_invalid_matching_reference_date_stops_the_build(self):
+        write_reference(self.reference / 'bad-date.tss', [(1, 2024023101, False)])
+        dates = load_pack_dates(self.reference)
+        target = self.base / 'out.pac'
+        with self.assertRaisesRegex(ValueError, r'Cannot advance DateRaw .* in .*bad-date\.tss'):
+            pack_directory_to_pac(self.source, target, dates=dates)
+        self.assertFalse(target.exists())
