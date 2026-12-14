@@ -16,8 +16,7 @@ from app.ui_common import Tasks
 
 
 TOOLS = {
-    'PAC Explorer': ('inventory_2', 'Inspect PAC files or merge a directory of DATA archives.'),
-    'TSS Explorer': ('folder_copy', 'Inspect TSS packages, nested FHM containers and resources.'),
+    'PAC/TSS Explorer': ('inventory_2', 'Browse the effective FHM roots from PAC and TSS folders.'),
     'FHM Explorer': ('account_tree', 'Inspect and export items from standalone FHM files.'),
     'PAC Packer': ('archive', 'Rebuild a single root or an entire PAC from exported files and metadata.'),
     'TSS Packer': ('layers', 'Rebuild a TSS package or batch from exported folders.'),
@@ -67,7 +66,7 @@ def index() -> None:
         if name not in views:
             with body, ui.column().classes('w-full gap-4') as view:
                 if name.endswith('Explorer'):
-                    ExplorerPage(name.split()[0], tasks)
+                    ExplorerPage(tasks, standalone=name == 'FHM Explorer')
                 elif name.endswith('Packer'):
                     PackerPage(name.split()[0], tasks)
                 elif name == 'PAC Diff':
@@ -97,7 +96,7 @@ def index() -> None:
                 ui.label('ACI File Tools').classes('brand-title')
                 ui.label('Ace Combat Infinity').classes('brand-subtitle')
         for group, names in (
-            ('Explore', ('PAC Explorer', 'TSS Explorer', 'FHM Explorer')),
+            ('Explore', ('PAC/TSS Explorer', 'FHM Explorer')),
             ('Pack', ('PAC Packer', 'TSS Packer', 'FHM Packer')),
             ('Compare', ('PAC Diff',)),
             ('Events', ('Game Events',)),
@@ -117,4 +116,4 @@ def index() -> None:
                 title = ui.label().classes('page-title')
                 description = ui.label().classes('page-description')
         body = ui.column().classes('w-full')
-    switch('PAC Explorer')
+    switch('PAC/TSS Explorer')

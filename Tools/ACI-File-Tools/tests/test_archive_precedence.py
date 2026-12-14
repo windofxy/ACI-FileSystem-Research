@@ -45,29 +45,33 @@ class ArchivePrecedenceTest(unittest.TestCase):
             1: 'DATA00.PAC', 2: 'DATA94.PAC', 3: 'DATA00.PAC', 4: 'DATA94.PAC', 5: 'DATA010_02.PAC',
         })
         self.assertEqual([root.header.hash_id for root in parse_pac_directory_merged(self.base)], [1, 2, 5])
+        workspace = ArchiveWorkspace(pac_folder=self.base)
+        self.assertEqual([workspace.root(entry.location) for entry in workspace.listing(workspace.start, None)],
+                         list(merged.values()))
 
-    def test_tss_uses_profile_order_and_preserves_physical_package_access(self):
+    def test_tss_only_merges_numbered_packages_in_profile_order(self):
         write_archive(self.base / 'NPWR04428_00-1.tss', [(1, 2020010101, False), (2, 2020010101, True)])
         write_archive(self.base / 'NPWR04428_00-5.tss', [(1, 2020010101, False), (2, 2019123101, False)])
         write_archive(self.base / 'NPWR04428_00-0.tss', [(3, 2020010101, False)], wrapper=b'GST444444\r\n')
         write_archive(self.base / 'NPWR04428_00-05.tss', [(1, 2025010101, False)])
         write_archive(self.base / 'copy' / 'NPWR04428_00-5.tss', [(1, 2024010101, False)])
-        workspace = ArchiveWorkspace('TSS', self.base)
-        cold = {entry.name: entry for entry in workspace.runtime_entries('full_scan')}
-        warm = {entry.name: entry for entry in workspace.runtime_entries('full_scan_after_region_0')}
+        workspace = ArchiveWorkspace(tss_folder=self.base)
+        cold = {entry.name: entry for entry in workspace.listing(workspace.start, None)}
+        warm = {entry.name: entry for entry in workspace.effective_roots('full_scan_after_region_0')}
         self.assertEqual(workspace.root(cold['0x00000001'].location).relative_path, 'NPWR04428_00-5.tss')
         self.assertEqual(workspace.root(warm['0x00000001'].location).relative_path, 'NPWR04428_00-1.tss')
         self.assertTrue(workspace.root(warm['0x00000002'].location).header.is_deleted)
-        self.assertEqual(len(workspace.listing(workspace.start, None)), 5)
+        self.assertEqual(set(workspace.slot_packages), {0, 1, 5})
         self.assertEqual(workspace.reader().container(cold['0x00000003'].location).container.count, 0)
+        self.assertEqual(cold['0x00000003'].location.parent(), workspace.start)
 
     def test_overlay_obeys_cross_archive_priority_and_exports_winning_markers(self):
         pacs, packages = self.base / 'pacs', self.base / 'tss'
         write_archive(pacs / 'DATA94.PAC', [(1, 2020010101, False), (2, 2020010101, False), (3, 2021010101, False)])
         write_archive(packages / 'NPWR04428_00-0.tss', [(1, 2020010101, False), (2, 2020010101, True),
                                                       (3, 2020010101, False)], wrapper=b'GST444444\r\n')
-        workspace = ArchiveWorkspace('PAC', pacs, packages)
-        effective = workspace.runtime_entries('region_0')
+        workspace = ArchiveWorkspace(pac_folder=pacs, tss_folder=packages)
+        effective = workspace.listing(workspace.start, None)
         self.assertEqual([workspace.root(entry.location).relative_path for entry in effective],
                          ['NPWR04428_00-0.tss', 'NPWR04428_00-0.tss', 'DATA94.PAC'])
         reader = workspace.reader()

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections import Counter
 from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
@@ -11,7 +10,6 @@ from app.pac_parser import (
     DPLCompressionHeader,
     FHMItem,
     PACDirectoryEntry,
-    PACFile,
     ParsedFHMContainer,
     TSSFile,
     build_fhm_item_metadata,
@@ -22,8 +20,6 @@ from app.pac_parser import (
     get_item_payload,
     parse_fhm_container,
     parse_pac_directory_merged,
-    parse_pac_file,
-    parse_tss_directory,
     parse_tss_file,
     read_fhm_blob_with_compression_headers,
     read_fhm_blob_with_compression_headers_from_buffer,
@@ -49,8 +45,6 @@ class Location:
     def parent(self) -> Location:
         if self.children:
             return Location(self.package_index, self.root_index, self.children[:-1])
-        if self.root_index is not None:
-            return Location(self.package_index)
         return Location()
 
 
@@ -70,61 +64,53 @@ class ContainerView:
 
 
 class ArchiveWorkspace:
-    def __init__(self, format_name: str, path: Path, tss_overlay: Path | None = None) -> None:
-        self.format = format_name
-        self.path = path
-        self.pac: PACFile | None = None
+    def __init__(
+        self, *, pac_folder: Path | None = None, tss_folder: Path | None = None, fhm_file: Path | None = None,
+    ) -> None:
+        self.pac_folder = pac_folder
+        self.tss_folder = tss_folder
+        self.fhm_file = fhm_file
         self.packages: list[TSSFile] = []
         self.roots: list[PACDirectoryEntry] = []
         self.start = Location()
         self.standalone: ContainerView | None = None
         self.package_roots: list[list[PACDirectoryEntry]] = []
-        self.package_name_counts: Counter[str] = Counter()
-        self.package_folder = path if path.is_dir() else path.parent
         self.slot_packages: dict[int, int] = {}
-        self._runtime_entries: dict[str, list[Entry]] = {}
-        if tss_overlay is not None and (format_name != 'PAC' or not path.is_dir()):
-            raise ValueError('Choose a PAC folder to load a TSS overlay.')
+        self._effective_roots: dict[str, list[Entry]] = {}
 
-        if format_name == 'FHM':
-            blob = path.read_bytes()
+        if fhm_file is not None:
+            blob = fhm_file.read_bytes()
             self.standalone = ContainerView(blob, parse_fhm_container(blob), None)
-        elif format_name == 'TSS':
-            self.packages = parse_tss_directory(path) if path.is_dir() else [parse_tss_file(path)]
-            if not path.is_dir():
-                self.start = Location(0)
-        elif path.is_dir():
-            self.roots = parse_pac_directory_merged(path, include_deleted=True)
-            if tss_overlay is not None:
-                self.package_folder = tss_overlay
-                self.packages = [
-                    parse_tss_file(candidate) for candidate in sorted(tss_overlay.iterdir())
-                    if candidate.suffix.casefold() == '.tss' and runtime_package_slot(candidate.stem) is not None
-                    and candidate.is_file()
-                ]
-                if not self.packages:
-                    raise ValueError(f'No numbered NPWR04428_00 TSS files found in {tss_overlay}.')
-        else:
-            self.pac = parse_pac_file(path)
-            self.roots = [PACDirectoryEntry(self.pac, header, 0, path.name) for header in self.pac.fhm_headers]
-
-        for index, package in enumerate(self.packages):
-            relative = package.path.relative_to(self.package_folder)
-            self.package_roots.append([
-                PACDirectoryEntry(package.pac_file, header, TSS_PRIORITY, str(relative), index)
-                for header in package.pac_file.fhm_headers
-            ])
-            self.package_name_counts[package.path.stem.casefold()] += 1
-            slot = runtime_package_slot(package.path.stem)
-            if slot is not None and relative.parent == Path('.'):
+            return
+        if pac_folder is None and tss_folder is None:
+            raise ValueError('Choose a PAC folder, a TSS folder, or both.')
+        if pac_folder is not None:
+            self.roots = parse_pac_directory_merged(pac_folder, include_deleted=True)
+        if tss_folder is not None:
+            if not tss_folder.is_dir():
+                raise ValueError(f'The TSS input must be a folder ({tss_folder}).')
+            for candidate in sorted(tss_folder.iterdir()):
+                if candidate.suffix.casefold() != '.tss' or not candidate.is_file():
+                    continue
+                slot = runtime_package_slot(candidate.stem)
+                if slot is None:
+                    continue
                 if slot in self.slot_packages:
-                    raise ValueError(f'Multiple TSS files in {self.package_folder} use slot {slot}.')
+                    raise ValueError(f'Multiple TSS files in {tss_folder} use slot {slot}.')
+                package = parse_tss_file(candidate)
+                index = len(self.packages)
                 self.slot_packages[slot] = index
+                self.packages.append(package)
+                self.package_roots.append([
+                    PACDirectoryEntry(package.pac_file, header, TSS_PRIORITY, candidate.name, index)
+                    for header in package.pac_file.fhm_headers
+                ])
+            if not self.packages:
+                raise ValueError(f'No numbered NPWR04428_00 TSS files found in {tss_folder}.')
 
-    def runtime_entries(self, profile: str) -> list[Entry]:
-        if profile not in self._runtime_entries:
-            slots = TSS_PROFILES[profile]
-            tss_sources = (self.package_roots[self.slot_packages[slot]] for slot in slots if slot in self.slot_packages)
+    def effective_roots(self, profile: str = 'full_scan') -> list[Entry]:
+        if profile not in self._effective_roots:
+            tss_sources = (self.package_roots[self.slot_packages[slot]] for slot in TSS_PROFILES[profile] if slot in self.slot_packages)
             winners = resolve_fhm_roots(chain(self.roots, *tss_sources))
             pac_indexes = {entry.header.hash_id: index for index, entry in enumerate(self.roots)}
             entries = []
@@ -132,31 +118,25 @@ class ArchiveWorkspace:
                 hash_id = root.header.hash_id
                 index = root.header.index if root.package_index is not None else pac_indexes[hash_id]
                 entries.append(Entry('root', hash_label(hash_id), Location(root.package_index, index)))
-            self._runtime_entries[profile] = entries
-        return self._runtime_entries[profile]
+            self._effective_roots[profile] = entries
+        return self._effective_roots[profile]
 
     def root(self, location: Location) -> PACDirectoryEntry:
         assert location.root_index is not None
         roots = self.roots if location.package_index is None else self.package_roots[location.package_index]
         return roots[location.root_index]
 
-    def listing(self, location: Location, view: ContainerView | None) -> list[Entry]:
+    def listing(self, location: Location, view: ContainerView | None, profile: str = 'full_scan') -> list[Entry]:
         if view is not None:
             return [Entry('item', item.display_name, location, item) for item in view.container.items]
-        if self.format == 'TSS' and self.packages and location.package_index is None:
-            return [Entry('package', package.path.name, Location(index)) for index, package in enumerate(self.packages)]
-        roots = self.roots if location.package_index is None else self.package_roots[location.package_index]
-        return [
-            Entry('root', hash_label(root.header.hash_id), Location(location.package_index, index))
-            for index, root in enumerate(roots)
-        ]
+        return self.effective_roots(profile)
 
     def breadcrumb(self, location: Location) -> str:
-        parts = [self.path.name]
-        if self.path.is_dir() and location.package_index is not None:
-            parts.append(str(self.packages[location.package_index].path.relative_to(self.package_folder)))
         if location.root_index is not None:
-            parts.append(hash_label(self.root(location).header.hash_id))
+            root = self.root(location)
+            parts = [root.relative_path, hash_label(root.header.hash_id)]
+        else:
+            parts = [self.fhm_file.name if self.fhm_file is not None else 'Effective roots']
         parts.extend(str(index) for index in location.children)
         return ' / '.join(parts)
 
@@ -164,10 +144,7 @@ class ArchiveWorkspace:
         return ArchiveReader(self)
 
     def package_target(self, base: Path, package_index: int) -> Path:
-        package = self.packages[package_index]
-        if self.package_name_counts[package.path.stem.casefold()] > 1:
-            return base / package.path.relative_to(self.package_folder).with_suffix('')
-        return base / package.path.stem
+        return base / self.packages[package_index].path.stem
 
     def write_archive_metadata(self, base: Path, package_index: int | None) -> None:
         if package_index is not None:
@@ -175,9 +152,6 @@ class ArchiveWorkspace:
             target = self.package_target(base, package_index)
             target.mkdir(parents=True, exist_ok=True)
             write_pac_archive_metadata_json(target, package.pac_file, tss_offset=package.inner_offset)
-        elif self.pac is not None:
-            base.mkdir(parents=True, exist_ok=True)
-            write_pac_archive_metadata_json(base, self.pac)
 
 
 class ArchiveReader:
@@ -280,7 +254,7 @@ class ArchiveReader:
         workspace = self.workspace
         if location.package_index is not None:
             base = workspace.package_target(base, location.package_index)
-        name = workspace.path.stem if workspace.standalone is not None else hash_label(workspace.root(location).header.hash_id)
+        name = workspace.fhm_file.stem if workspace.fhm_file is not None else hash_label(workspace.root(location).header.hash_id)
         return base.joinpath(name, *(str(index) for index in location.children))
 
     def export_filtered(self, entries: list[Entry], base: Path, progress) -> None:
