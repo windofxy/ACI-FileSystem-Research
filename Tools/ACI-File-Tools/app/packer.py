@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import fields
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -9,16 +10,16 @@ from nicegui import ui
 from app.archive_workspace import hash_label
 from app.fhm_builder import flatten_built_items, pack_directory_to_fhm, preview_directory_fhm_info, scan_directory_as_fhm_source
 from app.pack_dates import load_pack_dates
-from app.pac_builder import load_pac_pack_source, pack_directory_to_pac, preview_pac_pack_info
+from app.pac_builder import pack_directory_to_pac
 from app.pac_parser import format_ace_date_rev, format_memory_type
 from app.tss_builder import load_tss_batch_source, pack_directory_to_tss_batch, preview_tss_batch_info, suggest_tss_output_path
-from app.ui_common import OUTPUT_DIR, EntryTable, Tasks, bytes_label, columns, confirm, key_values, local_path, metrics, path_field, show_error
+from app.ui_common import OUTPUT_DIR, EntryTable, Tasks, bytes_label, columns, confirm, key_values, local_path, metrics, path_field, pick_path, show_error
 
 
 def pack_archive(
-    format_name: str, source, target: Path, report, *, overwrite: bool, reference_dir: Path | None = None,
+    format_name: str, source, target: Path, report, *, overwrite: bool, reference_dirs: tuple[Path, ...] = (),
 ) -> list[Path]:
-    dates = load_pack_dates(reference_dir, report) if format_name in ('PAC', 'TSS') else None
+    dates = load_pack_dates(reference_dirs, report) if format_name in ('PAC', 'TSS') else None
     output_dir = target if format_name == 'TSS' else target.parent
     output_dir.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix='.aci-pack-', dir=output_dir) as staging:
@@ -46,30 +47,37 @@ def pack_archive(
 
 
 class PackerPage:
-    def __init__(self, format_name: str, tasks: Tasks) -> None:
-        self.format = format_name
+    def __init__(self, tasks: Tasks, *, standalone: bool = False) -> None:
+        self.standalone = standalone
         self.tasks = tasks
         self.source = None
         self.info = None
         self.default_target: Path | None = None
-        self.reference_field: ui.input | None = None
+        self.reference_fields: list[ui.input] = []
         with ui.column().classes('panel w-full gap-3'):
             with ui.element('div').classes('form-grid'):
                 self.source_field = path_field('Source folder', mode='folder')
-                self.output_field = path_field(
-                    'Output folder' if format_name == 'TSS' else f'Output {format_name}',
-                    mode='folder' if format_name == 'TSS' else 'save',
-                    suffix='' if format_name == 'TSS' else f'.{format_name.lower()}',
-                    start=OUTPUT_DIR,
-                )
-            if format_name in ('PAC', 'TSS'):
-                self.reference_field = path_field('PAC/TSS reference folder (optional)', mode='folder')
-                self.reference_field.on('keydown.enter', self.preview)
-                self.reference_field.on_value_change(self.invalidate_preview)
+                if standalone:
+                    self.output_field = path_field('Output FHM', mode='save', suffix='.fhm', start=OUTPUT_DIR)
+                else:
+                    with ui.row().classes('w-full items-center no-wrap gap-1'):
+                        self.output_field = path_field('Output path', mode='save', suffix='.pac', start=OUTPUT_DIR)
+                        self.output_field.props('placeholder="PAC file or output folder"')
+                        ui.button(icon='drive_file_move', on_click=self.choose_output_folder).props(
+                            'flat round aria-label="Browse output folder"',
+                        ).tooltip('Browse output folder')
+                    for name in ('PAC', 'TSS'):
+                        field = path_field(f'{name} reference folder (optional)', mode='folder')
+                        field.on('keydown.enter', self.preview)
+                        field.on_value_change(self.invalidate_preview)
+                        self.reference_fields.append(field)
             with ui.row().classes('w-full items-center gap-3'):
                 ui.button('Preview', icon='manage_search', on_click=self.preview).props('outline')
-                self.pack_button = ui.button(f'Pack {format_name}', icon='inventory_2', on_click=self.pack).props('unelevated')
-                self.pack_button.disable()
+                self.pack_buttons = {
+                    name: ui.button(f'Pack {name}', icon='inventory_2', on_click=partial(self.pack, name)).props('unelevated')
+                    for name in (('FHM',) if standalone else ('PAC', 'TSS'))
+                }
+                self.update_pack_buttons()
                 self.status = ui.label('Choose a source folder and load its preview.').classes('muted break-all')
             self.source_field.on('keydown.enter', self.preview)
             self.source_field.on_value_change(self.change_source)
@@ -83,49 +91,57 @@ class PackerPage:
 
     def invalidate_preview(self) -> None:
         self.source = self.info = None
-        self.pack_button.disable()
+        self.update_pack_buttons()
         self.status.set_text('Load the source preview before packing.')
         self.render_preview()
 
-    def reference_value(self) -> str:
-        return (self.reference_field.value or '').strip() if self.reference_field is not None else ''
+    def update_pack_buttons(self) -> None:
+        for name, button in self.pack_buttons.items():
+            button.set_enabled(self.source is not None and (name != 'PAC' or self.source.mode == 'single'))
+
+    async def choose_output_folder(self) -> None:
+        path = await pick_path(self.output_field.value, mode='folder', start=OUTPUT_DIR)
+        if path is not None:
+            self.output_field.set_value(str(path))
+
+    def reference_values(self) -> tuple[str, ...]:
+        return tuple((field.value or '').strip() for field in self.reference_fields)
 
     async def preview(self) -> None:
         source_value = self.source_field.value
-        reference_value = self.reference_value()
+        reference_values = self.reference_values()
         try:
             path = local_path(source_value)
-            reference_dir = local_path(reference_value) if reference_value else None
+            reference_dirs = tuple(local_path(value) for value in reference_values if value)
         except ValueError as error:
             show_error('Load packer source', str(error))
             return
-        self.change_source()
+        self.invalidate_preview()
 
         def read(report):
-            if self.format == 'FHM':
+            if self.standalone:
                 source = scan_directory_as_fhm_source(path)
                 return source, preview_directory_fhm_info(source)
-            dates = load_pack_dates(reference_dir, report)
-            if self.format == 'TSS':
-                source = load_tss_batch_source(path)
-                return source, preview_tss_batch_info(source, dates=dates)
-            source = load_pac_pack_source(path, report)
-            return source, preview_pac_pack_info(source, dates=dates)
+            source = load_tss_batch_source(path)
+            dates = load_pack_dates(reference_dirs, report)
+            return source, preview_tss_batch_info(source, dates=dates)
 
-        result = await self.tasks.run(f'Previewing {self.format}', read)
-        if result is None or source_value != self.source_field.value or reference_value != self.reference_value():
+        result = await self.tasks.run('Previewing FHM' if self.standalone else 'Previewing PAC and TSS', read)
+        if result is None or source_value != self.source_field.value or reference_values != self.reference_values():
             return
         self.source, self.info = result
-        if self.format == 'TSS':
+        if self.standalone:
+            self.default_target = path.with_suffix('.fhm')
+        elif self.source.mode == 'batch':
             self.default_target = path.parent
-        elif self.format == 'PAC' and self.source.mode == 'root_directory':
+        elif self.source.packages[0].archive_source.mode == 'root_directory':
             self.default_target = path / f'{path.name}.pac'
         else:
-            self.default_target = path.with_suffix(f'.{self.format.lower()}')
+            self.default_target = path.with_suffix('.pac')
         if not self.output_field.value:
             self.output_field.set_value(str(self.default_target))
-        self.pack_button.enable()
-        self.status.set_text(f'Loaded {path}')
+        self.update_pack_buttons()
+        self.status.set_text(f'Loaded {len(self.info):,} TSS packages' if not self.standalone and self.source.mode == 'batch' else f'Loaded {path}')
         self.render_preview()
 
     def render_preview(self) -> None:
@@ -134,15 +150,16 @@ class PackerPage:
             if self.info is None:
                 with ui.column().classes('panel w-full'):
                     ui.label('Build preview').classes('panel-title')
-                    if self.format == 'FHM':
+                    if self.standalone:
                         ui.label('Files become Normal items. Subfolders become Child FHM containers.').classes('muted')
                     else:
                         ui.label('Use a folder exported by the Explorer, including its metadata JSON files.').classes('muted')
-            elif self.format == 'FHM':
+            elif self.standalone:
                 self.render_fhm()
-            elif self.format == 'PAC':
-                self.render_pac(self.info)
-                self.render_warnings(self.source.warnings)
+            elif self.source.mode == 'single':
+                info = self.info[0]
+                self.render_pac(info.pac_info)
+                self.render_warnings(info.warnings)
             else:
                 self.render_tss()
 
@@ -265,33 +282,45 @@ class PackerPage:
                     for index, warning in enumerate(warnings)
                 ])
 
-    async def pack(self) -> None:
+    async def pack(self, format_name: str) -> None:
         source = self.source
-        if source is None:
+        if source is None or (format_name == 'PAC' and source.mode != 'single'):
             return
+        output_value = self.output_field.value
+        reference_values = self.reference_values()
+        pack_source = source
         try:
-            target = local_path(self.output_field.value)
-            reference_value = self.reference_value()
-            reference_dir = local_path(reference_value) if reference_value else None
+            target = local_path(output_value)
+            reference_dirs = tuple(local_path(value) for value in reference_values if value)
+            if not self.standalone:
+                pac_file = target.suffix.casefold() == '.pac' and not target.is_dir()
+                if target.is_file() and not pac_file:
+                    raise ValueError('Enter an output folder or a PAC file path.')
+                if format_name == 'PAC':
+                    pack_source = source.packages[0].archive_source
+                    if not pac_file:
+                        target = target / f'{source.source_dir.name}.pac'
+                elif pac_file:
+                    target = target.parent
         except ValueError as error:
             show_error('Pack output', str(error))
             return
-        if self.format == 'TSS':
+        if format_name == 'TSS':
             outputs = [suggest_tss_output_path(package, target) for package in source.packages]
         else:
             outputs = [target]
-        if self.format == 'FHM' and target.resolve().is_relative_to(source.path.resolve()):
+        if format_name == 'FHM' and target.resolve().is_relative_to(source.path.resolve()):
             show_error('Pack output', 'Choose an output file outside the source folder.')
             return
         existing = [str(path) for path in outputs if path.exists()]
         if existing and not await confirm('Overwrite existing files?', '\n'.join(existing[:10]), 'Overwrite'):
             return
-        if source is not self.source or reference_value != self.reference_value():
+        if source is not self.source or output_value != self.output_field.value or reference_values != self.reference_values():
             return
         paths = await self.tasks.run(
-            f'Packing {self.format}',
-            lambda report: pack_archive(self.format, source, target, report, overwrite=bool(existing), reference_dir=reference_dir),
+            f'Packing {format_name}',
+            lambda report: pack_archive(format_name, pack_source, target, report, overwrite=bool(existing), reference_dirs=reference_dirs),
         )
         if paths is not None:
             self.status.set_text(f'Packed {paths[0]}' if len(paths) == 1 else f'Packed {len(paths):,} files in {target}')
-            ui.notify(f'Packed {len(paths):,} {self.format} file(s).', type='positive')
+            ui.notify(f'Packed {len(paths):,} {format_name} file(s).', type='positive')

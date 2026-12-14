@@ -31,7 +31,7 @@ class PackDates:
 
 
 def load_pack_dates(
-    reference_dir: str | Path | None = None,
+    reference_dir: str | Path | tuple[Path, ...] | None = None,
     progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> PackDates:
     current = _date_raw(date.today())
@@ -39,11 +39,15 @@ def load_pack_dates(
     if reference_dir is None:
         return PackDates(current, references)
 
-    directory = Path(reference_dir)
-    if not directory.is_dir():
-        raise ValueError(f'The PAC/TSS reference folder does not exist or is not a directory ({directory}).')
-    archives = sorted(path for path in directory.rglob('*') if path.suffix.lower() in ('.pac', '.tss') and path.is_file())
-    for index, path in enumerate(archives, 1):
+    directories = reference_dir if isinstance(reference_dir, tuple) else (Path(reference_dir),)
+    archives: set[Path] = set()
+    for directory in directories:
+        if not directory.is_dir():
+            raise ValueError(f'The PAC/TSS reference folder does not exist or is not a directory ({directory}).')
+        archives.update(
+            path for path in directory.rglob('*') if path.suffix.lower() in ('.pac', '.tss') and path.is_file()
+        )
+    for index, path in enumerate(sorted(archives), 1):
         if progress_callback is not None:
             progress_callback(index - 1, len(archives), f'Reading reference {path.name}')
         try:

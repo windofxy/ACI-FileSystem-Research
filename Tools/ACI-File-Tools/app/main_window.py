@@ -18,8 +18,7 @@ from app.ui_common import Tasks
 TOOLS = {
     'PAC/TSS Explorer': ('inventory_2', 'Browse the effective FHM roots from PAC and TSS folders.'),
     'FHM Explorer': ('account_tree', 'Inspect and export items from standalone FHM files.'),
-    'PAC Packer': ('archive', 'Rebuild a single root or an entire PAC from exported files and metadata.'),
-    'TSS Packer': ('layers', 'Rebuild a TSS package or batch from exported folders.'),
+    'PAC/TSS Packer': ('archive', 'Preview exported FHM roots and pack them as PAC or TSS.'),
     'FHM Packer': ('create_new_folder', 'Build a standalone FHM from a local folder tree.'),
     'PAC Diff': ('difference', 'Compare original and rebuilt PAC roots by HashID.'),
     'UIFont View': ('font_download', 'Inspect UIFONT blocks, glyph metrics and NUT atlas pages.'),
@@ -68,7 +67,7 @@ def index() -> None:
                 if name.endswith('Explorer'):
                     ExplorerPage(tasks, standalone=name == 'FHM Explorer')
                 elif name.endswith('Packer'):
-                    PackerPage(name.split()[0], tasks)
+                    PackerPage(tasks, standalone=name == 'FHM Packer')
                 elif name == 'PAC Diff':
                     DiffPage(tasks)
                 elif name == 'UIFont View':
@@ -97,7 +96,7 @@ def index() -> None:
                 ui.label('Ace Combat Infinity').classes('brand-subtitle')
         for group, names in (
             ('Explore', ('PAC/TSS Explorer', 'FHM Explorer')),
-            ('Pack', ('PAC Packer', 'TSS Packer', 'FHM Packer')),
+            ('Pack', ('PAC/TSS Packer', 'FHM Packer')),
             ('Compare', ('PAC Diff',)),
             ('Events', ('Game Events',)),
             ('Fonts', ('UIFont View', 'UIFont Create')),

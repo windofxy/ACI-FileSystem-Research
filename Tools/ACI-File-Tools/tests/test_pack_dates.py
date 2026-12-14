@@ -87,3 +87,11 @@ class PackDatesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r'Cannot advance DateRaw .* in .*bad-date\.tss'):
             pack_directory_to_pac(self.source, target, dates=dates)
         self.assertFalse(target.exists())
+
+    def test_two_reference_folders_contribute_to_the_same_build(self):
+        tss_reference = self.base / 'tss-reference'
+        write_reference(self.reference / 'DATA00.PAC', [(1, 2023123107, False), (3, 2024123107, False)])
+        write_reference(tss_reference / 'nested' / 'patch.tss', [(1, 2024022899, True), (3, 2024010114, False)])
+
+        dates = load_pack_dates((self.reference, tss_reference))
+        self.assertEqual([dates.for_root(hash_id) for hash_id in (1, 2, 3)], [2024022901, dates.current, 2025010101])
