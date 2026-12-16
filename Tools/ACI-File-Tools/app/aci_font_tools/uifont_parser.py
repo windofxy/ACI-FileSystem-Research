@@ -1,9 +1,19 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
+from itertools import chain
+import os
 from pathlib import Path
+from typing import Callable
+
+from app.aci_game_event_tools.tss_runtime import TSS_PROFILES
+from app.archive_workspace import ArchiveWorkspace
+from app.pac_parser import get_item_payload
 
 
+UIFONT_PRIORITY_OFFSET = 0x08
+UIFONT_MAX_PRIORITY = 0xFFFFFFFF
 BLOCK_NAME_SIZE = 0x20
 PAGE_TABLE_ENTRIES = 255
 PAGE_TABLE_SIZE = PAGE_TABLE_ENTRIES * 4
@@ -18,6 +28,90 @@ def be16(data: bytes, offset: int) -> int:
 
 def be32(data: bytes, offset: int) -> int:
     return int.from_bytes(data[offset : offset + 4], "big", signed=False)
+
+
+def next_uifont_priority(
+    directory: Path | None, report: Callable[[int, int, str], None], *,
+    output_file: Path | None = None, tss_directory: Path | None = None,
+) -> int:
+    folders = [str(path) for path in (directory, tss_directory) if path is not None]
+    if not folders:
+        raise ValueError("Choose a UIFONT reference folder.")
+    loose = _loose_uifont_headers(directory, output_file, report) if directory is not None else ()
+    packed = _tss_uifont_headers(tss_directory, report) if tss_directory is not None else ()
+    maximum = -1
+    highest = None
+    count = 0
+    for source, header in chain(loose, packed):
+        if len(header) < 0x10 or header[:4] != b"ACF\x00":
+            raise ValueError(f"Cannot read an ACF priority from {source}.")
+        priority = be32(header, UIFONT_PRIORITY_OFFSET)
+        if priority > maximum:
+            maximum = priority
+            highest = source
+        count += 1
+
+    if highest is None:
+        raise ValueError(f"No reference UIFONT files found in {', '.join(folders)}.")
+    if maximum == UIFONT_MAX_PRIORITY:
+        raise ValueError(f"{highest} already has the maximum UIFONT priority (0xFFFFFFFF).")
+    report(0, 0, f"Scanned {count:,} UIFont files · highest priority 0x{maximum:08X}")
+    return maximum + 1
+
+
+def _loose_uifont_headers(
+    directory: Path, output_file: Path | None, report: Callable[[int, int, str], None],
+) -> Iterator[tuple[str, bytes]]:
+    directory = directory.resolve()
+    if not directory.is_dir():
+        raise ValueError(f"ACEText reference folder does not exist: {directory}")
+    # Saving replaces the directory entry, so resolve the parent and keep the filename.
+    excluded = output_file.parent.resolve() / output_file.name if output_file is not None else None
+
+    def raise_walk_error(error: OSError) -> None:
+        raise error
+
+    report(0, 0, f"Scanning UIFONT priorities in {directory}")
+    for index, (folder, _, files) in enumerate(os.walk(directory, onerror=raise_walk_error)):
+        if index % 128 == 0:
+            report(0, 0, f"Scanning UIFONT priorities in {folder}")
+        for filename in files:
+            if not filename.lower().endswith(".uifont"):
+                continue
+            path = Path(folder) / filename
+            if path == excluded:
+                continue
+            with path.open("rb") as stream:
+                header = stream.read(0x10)
+            yield str(path), header
+
+
+def _tss_uifont_headers(
+    directory: Path, report: Callable[[int, int, str], None],
+) -> Iterator[tuple[str, bytes]]:
+    report(0, 0, f"Reading original TSS slots 0–14 in {directory}")
+    workspace = ArchiveWorkspace(tss_folder=directory, tss_slots=range(15))
+    # A full-slot winner can differ from the root loaded during a region's startup.
+    roots = {}
+    for profile in TSS_PROFILES:
+        for entry in workspace.effective_roots(profile):
+            root = workspace.root(entry.location)
+            if not root.header.is_deleted:
+                roots[entry.location] = root
+    reader = workspace.reader()
+    ordered = sorted(roots.items(), key=lambda pair: (pair[1].relative_path, pair[1].header.index))
+    for index, (location, root) in enumerate(ordered):
+        source = workspace.breadcrumb(location)
+        report(index, len(ordered), f"Scanning TSS UIFONT priorities · {source}")
+        try:
+            view = reader.container(location)
+            for entry in reader.recursive_entries(location, view):
+                item = entry.item
+                if item is not None and item.resource_extension == ".uifont":
+                    font = f"{workspace.breadcrumb(entry.location)} / {entry.name}"
+                    yield font, get_item_payload(view.blob, item)[:0x10]
+        except (OSError, ValueError) as error:
+            raise ValueError(f"Could not scan UIFONT priorities in {source} · {error}") from error
 
 
 def codepoint_bytes_to_int(raw: bytes) -> int:

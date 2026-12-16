@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
@@ -66,6 +67,7 @@ class ContainerView:
 class ArchiveWorkspace:
     def __init__(
         self, *, pac_folder: Path | None = None, tss_folder: Path | None = None, fhm_file: Path | None = None,
+        tss_slots: Collection[int] | None = None,
     ) -> None:
         self.pac_folder = pac_folder
         self.tss_folder = tss_folder
@@ -93,11 +95,14 @@ class ArchiveWorkspace:
                 if candidate.suffix.casefold() != '.tss' or not candidate.is_file():
                     continue
                 slot = runtime_package_slot(candidate.stem)
-                if slot is None:
+                if slot is None or (tss_slots is not None and slot not in tss_slots):
                     continue
                 if slot in self.slot_packages:
                     raise ValueError(f'Multiple TSS files in {tss_folder} use slot {slot}.')
-                package = parse_tss_file(candidate)
+                try:
+                    package = parse_tss_file(candidate)
+                except (OSError, ValueError) as error:
+                    raise ValueError(f'Could not read TSS {candidate} · {error}') from error
                 index = len(self.packages)
                 self.slot_packages[slot] = index
                 self.packages.append(package)
@@ -106,7 +111,7 @@ class ArchiveWorkspace:
                     for header in package.pac_file.fhm_headers
                 ])
             if not self.packages:
-                raise ValueError(f'No numbered NPWR04428_00 TSS files found in {tss_folder}.')
+                raise ValueError(f'No matching numbered NPWR04428_00 TSS files found in {tss_folder}.')
 
     def effective_roots(self, profile: str = 'full_scan') -> list[Entry]:
         if profile not in self._effective_roots:

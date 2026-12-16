@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Callable
 
 from app.pack_dates import PackDates, iter_pack_reference_archives, pack_dates_from_archives
-from app.pac_builder import PACContainerSource, PACPackSource
+from app.pac_builder import PACContainerSource, PACPackSource, range_types_by_index
 from app.pac_parser import (
     FHMHeader, PACFile, ParsedFHMContainer, get_child_container, get_item_payload, parse_fhm_container, read_fhm_blob,
 )
@@ -78,7 +78,8 @@ def _same_root(root: PACPackSource, archive: PACFile, header: FHMHeader) -> bool
     )
     if any(metadata.get(key, 0) != value for key, value in loader_metadata):
         return False
-    ranges = [(r['MemoryType'], r['Size'], r['Alignment']) for r in root.root_ranges_metadata]
+    range_types = range_types_by_index(root)
+    ranges = [(range_types[index], r['Size'], r['Alignment']) for index, r in enumerate(root.root_ranges_metadata)]
     if ranges != [(r.memory_type, r.size, r.alignment) for r in header.memory_ranges]:
         return False
     if root.is_deleted:

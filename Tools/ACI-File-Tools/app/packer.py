@@ -350,7 +350,7 @@ class PackerPage:
             return
         if self.compact_diff is not None and compact_diff != self.compact_diff.value:
             return
-        pack_source = source.archive_source if format_name == 'PAC' else source
+        pack_source = source if self.standalone else source.source_dir
         path = await self.tasks.run(
             f'Packing {format_name}',
             lambda report: pack_archive(

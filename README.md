@@ -32,6 +32,12 @@ To build a smaller overlay, enable **Compact TSS diff (use original reference ar
 
 **Fonts** includes UIFONT View for inspecting glyphs and NUT atlases, and UIFONT Create for standalone atlas generation and template-based UIFONT, UITX and NUT rebuilds. Keep the template's sibling assets in their exported directory tree. The app bundles Microsoft DirectXTex's `texconv.exe` for DXT5 conversion. [DirectXTex license](Tools/ACI-File-Tools/app/thirdparty/DirectXTex-LICENSE.txt)
 
+In **UIFont Create**, load a template, select an unpacked PAC/TSS tree such as `FullGame` in **ACEText reference folder**, and click **Import Codepoint by ACEText**. The importer matches ACT and UIFONT groups using the big-endian value at header offset `0x08` and the extracted paths. Mission dialogue uses `R20_radio` and movie subtitles use `R30_radio`. For menu groups with multiple candidate fonts, each candidate receives the group's text characters because the final font is chosen by the UI layout at runtime.
+
+The importer reads every language in the folder, replaces CJK and Cyrillic codepoints in matching editable blocks, and keeps the other existing glyphs. Newly imported codepoints exclude private-use and control codes. The completion dialog lists fonts that have no editable block and ACT files with no matching group. The reference folder is saved with the preset.
+
+Enable **Set priority above reference UIFonts** to scan either reference folder or both when generating a preview. The **ACEText reference folder** supplies unpacked UIFonts, including those in subfolders. The scan skips an existing UIFont at the output path. In the optional **TSS reference folder**, put the original `NPWR04428_00-0.tss` through `NPWR04428_00-14.tss` files directly in the folder. The scan checks the effective FHM roots across the regional startup and full-slot profiles. The preview shows the highest priority found plus one, written at ACF header offset `0x08`. Both folders and the checkbox are saved with the preset.
+
 **Text** includes ACT viewing, JSON and ParaTranz conversion, batch translation with UTF-16BE charset exports, and ACETable viewing, editing and LVST export.
 
 **Game Events** reads unpacked TSS folders and resolves effective activity roots using the selected runtime load profile. Switch views to compare schedules, ranking rules, challenges, drop rewards and reward catalogs across packages. Edit schedule windows and export modified LVST files with their relative paths. [Game event configuration](Docs/Game_Event_Configuration.md)

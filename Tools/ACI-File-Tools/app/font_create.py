@@ -1,17 +1,24 @@
 from __future__ import annotations
 
 from dataclasses import asdict, replace
+import json
 from pathlib import Path
 import re
+from shutil import copy2
 from tempfile import TemporaryDirectory
+from threading import Lock
 
 from nicegui import ui
 
+from app.aci_font_tools.ace_text_charset import replace_ace_text_codepoints, replaceable, scan_ace_text_charsets
 from app.aci_font_tools.atlas_generator import AtlasResult, build_ascii_charset, generate_atlas, save_result
+from app.aci_font_tools.uifont_archive import plan_atlas_metadata
 from app.aci_font_tools.uifont_builder import (
-    UIFontBuildConfig, UIFontBuildResult, _is_cjk_or_kana_codepoint, build_uifont_package, save_uifont_package,
+    UIFontBuildConfig, UIFontBuildResult, append_font_block, build_uifont_package, save_uifont_package,
 )
-from app.aci_font_tools.uifont_parser import parse_uifont
+from app.aci_font_tools.uifont_parser import (
+    UIFONT_PRIORITY_OFFSET, UIFontBlock, UIFontContainer, be32, next_uifont_priority, parse_uifont,
+)
 from app.font_view import codepoint_label, glyph_char, image_url
 from app.localization import CONFIG_DIR, choose_output, read_json, write_json
 from app.ui_common import OUTPUT_DIR, EntryTable, Tasks, confirm, key_values, local_path, path_field, pick_path, show_error
@@ -19,13 +26,15 @@ from app.ui_common import OUTPUT_DIR, EntryTable, Tasks, confirm, key_values, lo
 
 FONT_CONFIG = CONFIG_DIR / 'uifont_creation_config.json'
 ASCII = [ord(char) for char in build_ascii_charset()]
+_FONT_SAVE_LOCK = Lock()
 
 
 def default_preset(name: str = 'Default') -> dict:
     return dict(
         preset_name=name, template_uifont_path='', output_dir=str(OUTPUT_DIR / 'fonts'), selected_font_path='',
+        ace_text_reference_dir='', tss_reference_dir='', override_uifont_priority=False,
         max_width=1024, max_height=1024, pixel_size=32, padding=1, selected_block_index=None,
-        standalone_charset_codepoints=ASCII.copy(), template_font_configs=[],
+        standalone_charset_codepoints=ASCII.copy(), template_font_configs=[], imported_font_blocks=[],
     )
 
 
@@ -47,10 +56,22 @@ def normalize_codepoints(values) -> list[int]:
     return list(dict.fromkeys(value for value in values if type(value) is int and 0 <= value <= 0xFFFF))
 
 
-def replaceable(codepoint: int) -> bool:
-    return _is_cjk_or_kana_codepoint(codepoint) or any(
-        start <= codepoint <= end for start, end in ((0x0400, 0x052F), (0x1C80, 0x1C8F), (0x2DE0, 0x2DFF), (0xA640, 0xA69F))
-    )
+def load_font_template(path: Path, imports: list[dict]) -> UIFontContainer:
+    template = parse_uifont(path)
+    sources = {path.resolve(): template}
+    for entry in imports:
+        if not isinstance(entry, dict) or not isinstance(entry.get('source_path'), str):
+            raise ValueError('Invalid imported UIFONT source in the preset.')
+        source_path = local_path(entry['source_path']).resolve()
+        index = entry.get('source_block_index')
+        name = entry.get('font_name')
+        if source_path not in sources:
+            sources[source_path] = parse_uifont(source_path)
+        blocks = sources[source_path].blocks
+        if type(index) is not int or not 0 <= index < len(blocks) or blocks[index].name != name:
+            raise ValueError(f'Imported font block {index} ({name}) was not found in {source_path}.')
+        template = append_font_block(template, blocks[index])
+    return template
 
 
 def read_charset(path: Path) -> list[int]:
@@ -73,27 +94,85 @@ def output_names(result: AtlasResult | UIFontBuildResult) -> list[Path]:
 def save_font(
     result: AtlasResult | UIFontBuildResult, directory: Path, allow_replace: set[Path],
 ) -> list[Path]:
-    names = output_names(result)
     directory = directory.resolve()
+    names = output_names(result)
     targets = [directory / name for name in names]
-    for path in targets:
-        if not path.resolve().is_relative_to(directory):
-            raise ValueError(f'Font output is outside the selected folder: {path}')
-        if path.is_dir() or (path.exists() and path not in allow_replace):
-            raise FileExistsError(f'Output already exists: {path}')
-    directory.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix='.aci-font-', dir=directory) as temporary:
-        staged = Path(temporary)
-        if isinstance(result, AtlasResult):
-            save_result(result, staged)
-            result.atlas_image.save(staged / 'atlas.png')
-            write_json(staged / 'atlas.json', result.to_metadata())
-        else:
-            save_uifont_package(replace(result, output_root=str(staged)))
-        for name, path in zip(names, targets):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            (staged / name).replace(path)
+    with _FONT_SAVE_LOCK:
+        for path in targets:
+            if not path.resolve().is_relative_to(directory):
+                raise ValueError(f'Font output is outside the selected folder: {path}')
+            if path.is_dir() or (path.exists() and path not in allow_replace):
+                raise FileExistsError(f'Output already exists: {path}')
+        directory.mkdir(parents=True, exist_ok=True)
+        root = _exported_root_metadata(directory) if isinstance(result, UIFontBuildResult) else None
+        with TemporaryDirectory(prefix='.aci-font-', dir=root.parent if root else directory) as temporary:
+            staged = Path(temporary)
+            files = dict(zip(targets, (staged / name for name in names)))
+            if isinstance(result, AtlasResult):
+                save_result(result, staged)
+                result.atlas_image.save(staged / 'atlas.png')
+                write_json(staged / 'atlas.json', result.to_metadata())
+            else:
+                save_uifont_package(replace(result, output_root=str(staged)))
+                if root is not None:
+                    root_metadata = read_json(root)
+                    ranges = root_metadata.setdefault('FHMMemoryRange[]', [])
+                    original_range_count = len(ranges)
+                    updates = plan_atlas_metadata(staged / result.uifont_relative_path, directory, ranges)
+                    for path in updates:
+                        if not path.resolve().is_relative_to(directory):
+                            raise ValueError(f'Atlas metadata is outside the selected folder: {path}')
+                    if len(ranges) != original_range_count:
+                        header = root_metadata['FHMHeader']
+                        header.setdefault('OriginalMemoryRangeCount', header.get('MemoryRangeCount', original_range_count))
+                        header['MemoryRangeCount'] = len(ranges)
+                        updates[root] = root_metadata
+                    for index, (path, metadata) in enumerate(updates.items()):
+                        sidecar = staged / f'item-{index}.json'
+                        sidecar.write_text(json.dumps(metadata, indent=2) + '\n', encoding='utf-8')
+                        files[path] = sidecar
+            _publish_font_files(files, staged)
     return targets
+
+
+def _exported_root_metadata(directory: Path) -> Path | None:
+    for folder in (directory, *directory.parents):
+        if folder.name:
+            sidecar = folder.with_name(f'{folder.name}.metadata.json')
+            if sidecar.is_file() and 'FHMHeader' in read_json(sidecar):
+                if sidecar.is_symlink():
+                    raise ValueError(f'Cannot update linked FHM metadata: {sidecar}')
+                return sidecar
+    return None
+
+
+def _publish_font_files(files: dict[Path, Path], staged: Path) -> None:
+    published: list[tuple[Path, Path | None]] = []
+    created_dirs: list[Path] = []
+    try:
+        for index, (target, source) in enumerate(files.items()):
+            missing = []
+            parent = target.parent
+            while not parent.exists():
+                missing.append(parent)
+                parent = parent.parent
+            for folder in reversed(missing):
+                folder.mkdir()
+                created_dirs.append(folder)
+            backup = staged / f'backup-{index}' if target.exists() else None
+            if backup is not None:
+                copy2(target, backup)
+            source.replace(target)
+            published.append((target, backup))
+    except OSError:
+        for target, backup in reversed(published):
+            if backup is None:
+                target.unlink()
+            else:
+                backup.replace(target)
+        for folder in reversed(created_dirs):
+            folder.rmdir()
+        raise
 
 
 class UIFontCreatePage:
@@ -101,9 +180,10 @@ class UIFontCreatePage:
         self.tasks = tasks
         self.presets = [default_preset()]
         self.active_preset = 0
-        self.template = None
+        self.template: UIFontContainer | None = None
         self.active_block = None
         self.configs: dict[int, UIFontBuildConfig] = {}
+        self.imported_font_blocks: list[dict] = []
         self.charset = ASCII.copy()
         self.selected_codepoint = None
         self.result: AtlasResult | UIFontBuildResult | None = None
@@ -127,11 +207,19 @@ class UIFontCreatePage:
             with ui.row().classes('w-full items-center gap-2'):
                 ui.button('Load template', on_click=self.load_template).props('outline')
                 ui.button('Standalone atlas', on_click=self.clear_template).props('flat')
-                self.blocks = ui.select({}, label='Template font block', on_change=self.change_block).props('outlined dense').classes('grow')
+                ui.button('Import Font Block from UIFont', on_click=self.import_font_block).props('outline no-caps')
+                self.blocks = ui.select({}, label='Template font block', on_change=self.change_block).props('outlined dense').classes('grow min-w-48')
+            with ui.row().classes('w-full items-center gap-2'):
+                with ui.column().classes('flex-1 min-w-0'):
+                    self.ace_text_reference = path_field('ACEText reference folder', mode='folder', start=OUTPUT_DIR)
+                with ui.column().classes('items-end gap-0'):
+                    ui.button('Import Codepoint by ACEText', on_click=self.import_ace_text_charset).props('outline no-caps')
+                    self.override_uifont_priority = ui.checkbox('Set priority above reference UIFonts')
+            self.tss_reference = path_field('TSS reference folder (optional)', mode='folder', start=OUTPUT_DIR)
             self.status = ui.label('Choose a source font or load a UIFONT template.').classes('muted break-all')
 
         with ui.element('div').classes('inspection-layout'):
-            with ui.column().classes('panel min-w-0 gap-3'):
+            with ui.element('fieldset').classes('panel min-w-0 flex flex-col gap-3') as self.charset_editor:
                 ui.label('Source font and charset').classes('panel-title')
                 self.font = path_field('Source font (TTF / OTF)', mode='file')
                 with ui.row().classes('w-full items-center gap-2'):
@@ -140,6 +228,9 @@ class UIFontCreatePage:
                     self.height = self.number('Max height', 1024, 32, 16384)
                     self.padding = self.number('Padding', 1, 0, 64)
                     ui.button('Apply font to all blocks', on_click=self.apply_font_to_all).props('flat')
+                self.preserve_template_metrics = ui.checkbox('Keep template layout metrics')
+                self.preserve_template_metrics.tooltip('Keep the selected block’s ascent, descent, maximum advance and line height.')
+                self.preserve_template_metrics.set_visibility(False)
                 with ui.row().classes('w-full items-center gap-2'):
                     self.codepoints = ui.input('Codepoints (U+4E00, 0x4E00, 4E00)').props('outlined dense').classes('grow')
                     self.codepoints.on('keydown.enter', lambda: self.change_charset('add'))
@@ -181,21 +272,32 @@ class UIFontCreatePage:
             config.font_path = self.font.value.strip()
             config.pixel_size = int(self.pixel_size.value or 0)
             config.charset_codepoints = self.charset.copy()
+            config.preserve_template_metrics = self.preserve_template_metrics.value
 
     def capture_preset(self) -> dict:
         self.capture_block()
         previous = self.presets[self.active_preset]
+        template_path = self.template_path.value.strip()
+        if self.template is None and template_path and template_path == previous.get('template_uifont_path'):
+            configs = previous.get('template_font_configs', [])
+            imports = previous.get('imported_font_blocks', [])
+        else:
+            configs = [asdict(config) for config in self.configs.values()]
+            imports = self.imported_font_blocks.copy()
         return dict(
-            preset_name=self.preset_name.value.strip() or 'Default', template_uifont_path=self.template_path.value.strip(),
+            preset_name=self.preset_name.value.strip() or 'Default', template_uifont_path=template_path,
             output_dir=self.output.value.strip(), selected_font_path=self.font.value.strip(),
+            ace_text_reference_dir=self.ace_text_reference.value.strip(),
+            tss_reference_dir=self.tss_reference.value.strip(),
+            override_uifont_priority=self.override_uifont_priority.value,
             max_width=int(self.width.value or 0), max_height=int(self.height.value or 0),
             pixel_size=int(self.pixel_size.value or 0), padding=int(self.padding.value or 0),
             selected_block_index=self.active_block if self.active_block is not None else previous.get('selected_block_index'),
             standalone_charset_codepoints=(
-                self.charset.copy() if self.template is None and not self.template_path.value.strip()
+                self.charset.copy() if self.template is None and not template_path
                 else previous.get('standalone_charset_codepoints', ASCII.copy())
             ),
-            template_font_configs=[asdict(config) for config in self.configs.values()],
+            template_font_configs=configs, imported_font_blocks=imports,
         )
 
     def payload(self) -> dict:
@@ -214,6 +316,9 @@ class UIFontCreatePage:
             self.preset_name.set_value(str(preset.get('preset_name') or 'Default'))
             self.output.set_value(str(preset.get('output_dir') or OUTPUT_DIR / 'fonts'))
             self.template_path.set_value(str(preset.get('template_uifont_path') or ''))
+            self.ace_text_reference.set_value(str(preset.get('ace_text_reference_dir') or ''))
+            self.tss_reference.set_value(str(preset.get('tss_reference_dir') or ''))
+            self.override_uifont_priority.set_value(preset.get('override_uifont_priority') is True)
             self.font.set_value(str(preset.get('selected_font_path') or ''))
             self.width.set_value(int(preset.get('max_width') or 1024))
             self.height.set_value(int(preset.get('max_height') or 1024))
@@ -291,44 +396,132 @@ class UIFontCreatePage:
         except ValueError as error:
             show_error('Open UIFONT template', str(error))
             return
-        template = await self.tasks.run('Opening UIFONT template', lambda _: parse_uifont(path))
+        if restore is None and self.imported_font_blocks and self.template is not None:
+            if path.resolve() == Path(self.template.source_file).resolve():
+                restore = self.capture_preset()
+        if restore is None and self.template is None:
+            previous = self.presets[self.active_preset]
+            if previous.get('imported_font_blocks') and self.template_path.value.strip() == previous.get('template_uifont_path'):
+                restore = previous
+        imports = (restore or {}).get('imported_font_blocks', [])
+        template = await self.tasks.run('Opening UIFONT template', lambda _: load_font_template(path, imports))
         if template is None:
             return
         if self.template is None:
             self.presets[self.active_preset]['standalone_charset_codepoints'] = self.charset.copy()
         self.reset_template_state()
         self.template = template
+        self.imported_font_blocks = imports.copy()
         restored = {
             entry['block_index']: entry for entry in (restore or {}).get('template_font_configs', [])
             if isinstance(entry, dict) and type(entry.get('block_index')) is int
         }
+        imported_start = len(template.blocks) - len(imports)
         for block in template.blocks:
-            if not block.has_embedded_glyphs:
-                continue
-            entry = restored.get(block.block_index, {})
-            suffix = re.search(r'\d+$', block.name)
-            inferred_size = int(suffix[0]) if suffix else (round(block.metrics_raw[3] / 64) if len(block.metrics_raw) > 3 else 0)
-            charset = normalize_codepoints(entry.get('charset_codepoints', [glyph.codepoint for glyph in block.glyphs]))
-            self.configs[block.block_index] = UIFontBuildConfig(
-                block.block_index, block.name, str(entry.get('font_path', self.font.value) or ''),
-                max(1, int(entry.get('pixel_size') or inferred_size or self.pixel_size.value or 32)), charset,
-            )
+            if block.has_embedded_glyphs:
+                self.configs[block.block_index] = self.make_block_config(
+                    block, restored.get(block.block_index, {}), imported=block.block_index >= imported_start,
+                )
         preferred = (restore or {}).get('selected_block_index')
-        self.active_block = preferred if preferred in self.configs else next(iter(self.configs), None)
-        self.blocks.set_options(
-            {key: f'{key} · {config.font_name}' for key, config in self.configs.items()}, value=self.active_block,
-        )
-        self.load_block()
+        self.update_block_list(preferred)
         self.status.set_text(f'Loaded {path} · {len(self.configs):,} editable blocks')
+
+    def make_block_config(self, block: UIFontBlock, entry: dict, *, imported: bool) -> UIFontBuildConfig:
+        suffix = re.search(r'\d+$', block.name)
+        inferred_size = int(suffix[0]) if suffix else (round(block.metrics_raw[3] / 64) if len(block.metrics_raw) > 3 else 0)
+        return UIFontBuildConfig(
+            block.block_index, block.name, str(entry.get('font_path', '' if imported else self.font.value) or ''),
+            max(1, int(entry.get('pixel_size') or inferred_size or self.pixel_size.value or 32)),
+            normalize_codepoints(entry.get('charset_codepoints', [glyph.codepoint for glyph in block.glyphs])),
+            allow_bitmap_source=imported,
+            preserve_template_metrics=entry.get('preserve_template_metrics') is True,
+        )
+
+    def update_block_list(self, preferred: int | None) -> None:
+        assert self.template is not None
+        imported_start = len(self.template.blocks) - len(self.imported_font_blocks)
+        options = {}
+        for block in self.template.blocks:
+            index = block.block_index
+            if index in self.configs:
+                options[index] = f'{index} · {block.name}'
+            elif index >= imported_start:
+                options[index] = f'{index} · {block.name} (reference only)'
+        self.active_block = preferred if preferred in options else next(iter(options), None)
+        self.blocks.set_options(options, value=self.active_block)
+        self.load_block()
+
+    async def import_font_block(self) -> None:
+        title = 'Import Font Block from UIFont'
+        template = self.template
+        if template is None:
+            show_error(title, 'Load a UIFONT template first.')
+            return
+        path = await pick_path(template.source_file, mode='file', suffix='.uifont')
+        if path is None:
+            return
+        source = await self.tasks.run('Opening source UIFONT', lambda _: parse_uifont(path))
+        if source is None:
+            return
+        if not source.blocks:
+            show_error(title, 'The selected UIFONT has no font blocks.')
+            return
+        with ui.dialog() as dialog, ui.card().classes('operation-card'):
+            ui.label(title).classes('panel-title')
+            ui.label(str(path)).classes('muted break-all')
+            options = {
+                block.block_index: f'{block.block_index} · {block.name} ({len(block.glyphs):,} glyphs)'
+                if block.has_embedded_glyphs else f'{block.block_index} · {block.name} (reference only)'
+                for block in source.blocks
+            }
+            selection = ui.select(options, value=next(iter(options)), label='Source font block').props('outlined dense').classes('w-full')
+            with ui.row().classes('w-full justify-end'):
+                ui.button('Cancel', on_click=lambda: dialog.submit(None)).props('flat')
+                ui.button('Import block', on_click=lambda: dialog.submit(selection.value)).props('unelevated')
+        try:
+            index = await dialog
+        finally:
+            dialog.delete()
+        if index is None:
+            return
+        if self.template is not template:
+            show_error(title, 'The UIFONT template changed. Choose the source block again.')
+            return
+        block = source.blocks[index]
+        try:
+            local_template = local_path(self.template_path.value).resolve()
+            if local_template != Path(template.source_file).resolve():
+                raise ValueError('Load the selected UIFONT template first.')
+            updated = append_font_block(template, block)
+        except ValueError as error:
+            show_error(title, str(error))
+            return
+        self.capture_block()
+        self.template = updated
+        self.imported_font_blocks.append(dict(
+            source_path=str(path.resolve()), source_block_index=index, font_name=block.name,
+        ))
+        appended = updated.blocks[-1]
+        if appended.has_embedded_glyphs:
+            self.configs[appended.block_index] = self.make_block_config(appended, {}, imported=True)
+        self.update_block_list(appended.block_index)
+        self.invalidate_preview()
+        self.status.set_text(f'Appended {appended.name} as block {appended.block_index}.')
+
+    def invalidate_preview(self) -> None:
+        self.result = self.result_signature = None
+        self.preview.clear()
+        self.save_button.disable()
 
     def reset_template_state(self) -> None:
         self.template = None
         self.configs = {}
+        self.imported_font_blocks = []
         self.active_block = None
         self.blocks.set_options({}, value=None)
-        self.result = None
-        self.preview.clear()
-        self.save_button.disable()
+        self.preserve_template_metrics.set_visibility(False)
+        self.charset_editor.props(remove='disabled')
+        self.invalidate_preview()
 
     def clear_template(self) -> None:
         self.capture_block()
@@ -346,11 +539,18 @@ class UIFontCreatePage:
         self.load_block()
 
     def load_block(self) -> None:
+        self.charset_editor.props(remove='disabled')
+        self.preserve_template_metrics.set_visibility(self.active_block in self.configs)
         if self.active_block in self.configs:
             config = self.configs[self.active_block]
             self.font.set_value(config.font_path)
             self.pixel_size.set_value(config.pixel_size)
+            self.preserve_template_metrics.set_value(config.preserve_template_metrics)
             self.set_charset(config.charset_codepoints)
+        elif self.active_block is not None:
+            self.font.set_value('')
+            self.set_charset([])
+            self.charset_editor.props('disabled')
 
     def apply_font_to_all(self) -> None:
         if not self.configs or not self.font.value.strip():
@@ -423,15 +623,88 @@ class UIFontCreatePage:
             self.set_charset([*self.charset, *imported] if self.template is not None else imported)
         self.status.set_text(f'Imported {path} · {len(self.charset):,} codepoints')
 
+    async def import_ace_text_charset(self) -> None:
+        title = 'Import Codepoint by ACEText'
+        template = self.template
+        try:
+            if template is None or local_path(self.template_path.value).resolve() != Path(template.source_file).resolve():
+                raise ValueError('Load the selected UIFONT template first.')
+            root = local_path(self.ace_text_reference.value)
+        except ValueError as error:
+            show_error(title, str(error))
+            return
+        reference_template = template
+        if self.imported_font_blocks:
+            original_count = len(template.blocks) - len(self.imported_font_blocks)
+            reference_template = replace(template, blocks=template.blocks[:original_count])
+        result = await self.tasks.run(
+            'Scanning ACEText reference folder', lambda report: scan_ace_text_charsets(root, reference_template, report),
+            cancellable=True,
+        )
+        if result is None:
+            return
+        if self.template is not template:
+            show_error(title, 'The UIFONT template changed during the scan. Run the import again.')
+            return
+
+        self.capture_block()
+        matched = set()
+        changed = 0
+        for config in self.configs.values():
+            codepoints = result.by_font.get(config.font_name)
+            if not codepoints:
+                continue
+            matched.add(config.font_name)
+            updated = replace_ace_text_codepoints(config.charset_codepoints, codepoints)
+            changed += updated != config.charset_codepoints
+            config.charset_codepoints = updated
+        if self.active_block in self.configs and self.configs[self.active_block].font_name in matched:
+            self.load_block()
+        if changed:
+            self.invalidate_preview()
+
+        summary = f'{result.file_count:,} ACEText files scanned · {changed:,} font blocks changed'
+        self.status.set_text(summary)
+        skipped = sorted(result.by_font.keys() - matched)
+        if skipped or result.unresolved or result.ambiguous_count:
+            with ui.dialog() as dialog, ui.card().classes('operation-card'):
+                ui.label(title).classes('panel-title')
+                ui.label(summary)
+                with ui.scroll_area().classes('w-full h-64'):
+                    if skipped:
+                        ui.label('Fonts without an editable block in this template')
+                        ui.label('\n'.join(skipped)).classes('muted whitespace-pre-wrap break-all')
+                    if result.ambiguous_count:
+                        ui.label(f'{result.ambiguous_count:,} ACT files contributed to multiple candidate fonts.')
+                    if result.unresolved:
+                        ui.label('ACT files with no matching UIFONT group')
+                        ui.label('\n'.join(result.unresolved)).classes('muted whitespace-pre-wrap break-all')
+                ui.button('Close', on_click=dialog.close).props('flat').classes('self-end')
+            dialog.on('hide', dialog.delete)
+            dialog.open()
+        else:
+            ui.notify(summary, type='positive')
+
     def build_signature(self) -> tuple:
         self.capture_block()
         options = (int(self.width.value or 0), int(self.height.value or 0), int(self.padding.value or 0))
+        references = self.priority_reference_paths()
         if self.template is None:
-            return (*options, self.font.value.strip(), int(self.pixel_size.value or 0), tuple(self.charset))
+            return (*options, self.font.value.strip(), int(self.pixel_size.value or 0), tuple(self.charset), references)
         sources = tuple(
-            (key, config.font_path, config.pixel_size, tuple(config.charset_codepoints)) for key, config in self.configs.items()
+            (key, config.font_path, config.pixel_size, tuple(config.charset_codepoints), config.preserve_template_metrics)
+            for key, config in self.configs.items()
         )
-        return (*options, self.template_path.value.strip(), sources)
+        imported = tuple((entry['source_path'], entry['source_block_index']) for entry in self.imported_font_blocks)
+        return (
+            *options, self.template_path.value.strip(), sources, imported,
+            references, self.output.value.strip() if references[0] else '',
+        )
+
+    def priority_reference_paths(self) -> tuple[str, str]:
+        if self.override_uifont_priority.value:
+            return self.ace_text_reference.value.strip(), self.tss_reference.value.strip()
+        return '', ''
 
     async def generate(self) -> None:
         try:
@@ -441,11 +714,19 @@ class UIFontCreatePage:
             ):
                 raise ValueError('Load the selected UIFONT template first.')
             output = local_path(self.output.value)
+            reference, tss_reference = self.priority_reference_paths()
+            if (reference or tss_reference) and template is None:
+                raise ValueError('Load a UIFONT template to set its priority.')
+            reference_dir = local_path(reference) if reference else None
+            tss_reference_dir = local_path(tss_reference) if tss_reference else None
             signature = self.build_signature()
             width, height, padding = signature[:3]
             font = local_path(self.font.value) if template is None else None
             configs = {
-                key: replace(config, font_path=str(local_path(config.font_path)), charset_codepoints=config.charset_codepoints.copy())
+                key: replace(
+                    config, font_path=str(local_path(config.font_path)) if config.font_path else '',
+                    charset_codepoints=config.charset_codepoints.copy(),
+                )
                 for key, config in self.configs.items()
             }
             charset = ''.join(chr(value) for value in self.charset)
@@ -454,11 +735,20 @@ class UIFontCreatePage:
             show_error('Generate font preview', str(error))
             return
 
+        if reference_dir is not None or tss_reference_dir is not None:
+            self.invalidate_preview()
+
         def build(report):
             if template is None:
                 result = generate_atlas(font, charset, pixel_size, width, height, padding, report)
             else:
-                result = build_uifont_package(template, configs, output, width, height, padding, report)
+                priority = None
+                if reference_dir is not None or tss_reference_dir is not None:
+                    output_file = output / Path(template.source_file).name
+                    priority = next_uifont_priority(
+                        reference_dir, report, output_file=output_file, tss_directory=tss_reference_dir,
+                    )
+                result = build_uifont_package(template, configs, output, width, height, padding, report, priority=priority)
             return result, image_url(result.atlas_image)
 
         generated = await self.tasks.run('Generating font atlas', build, cancellable=True)
@@ -486,6 +776,7 @@ class UIFontCreatePage:
                     key_values((
                         ('Pages', len(result.atlas_pages)), ('Fallback glyphs', result.debug_metadata['fallback_glyph_count']),
                         ('Packing', result.debug_metadata['packing_mode']),
+                        ('UIFONT priority', f'0x{be32(result.uifont_bytes, UIFONT_PRIORITY_OFFSET):08X}'),
                     ))
             self.save_button.enable()
             self.status.set_text('Atlas preview ready')
@@ -507,6 +798,10 @@ class UIFontCreatePage:
             return
         if isinstance(result, UIFontBuildResult) and output == Path(result.template_path).parent.resolve():
             show_error('Save font', 'Choose an output folder separate from the UIFONT template.')
+            return
+        source_folders = {local_path(entry['source_path']).resolve().parent for entry in self.imported_font_blocks}
+        if output in source_folders:
+            show_error('Save font', 'Choose an output folder separate from the imported UIFONT sources.')
             return
         existing = {output / name for name in output_names(result) if (output / name).exists()}
         if existing and not await confirm('Overwrite font output?', '\n'.join(map(str, sorted(existing)[:12])), 'Save output'):

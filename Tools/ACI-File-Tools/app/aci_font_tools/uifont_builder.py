@@ -14,6 +14,8 @@ from .uifont_parser import (
     BLOCK_HEADER_SIZE,
     BLOCK_NAME_SIZE,
     GLYPH_RECORD_SIZE,
+    UIFONT_MAX_PRIORITY,
+    UIFONT_PRIORITY_OFFSET,
     UIFontBlock,
     UIFontContainer,
     UIFontGlyph,
@@ -189,6 +191,8 @@ class UIFontBuildConfig:
     font_path: str
     pixel_size: int
     charset_codepoints: list[int]
+    allow_bitmap_source: bool = False
+    preserve_template_metrics: bool = False
 
     @property
     def charset_text(self) -> str:
@@ -252,6 +256,14 @@ class UIFontBuildResult:
     debug_metadata: dict[str, Any]
 
 
+def append_font_block(template: UIFontContainer, block: UIFontBlock) -> UIFontContainer:
+    index = len(template.blocks)
+    if index >= 0xFF:
+        raise ValueError("A UIFONT can store at most 255 font blocks.")
+    appended = replace(block, block_index=index, glyphs=[replace(glyph, block_index=index) for glyph in block.glyphs])
+    return replace(template, blocks=[*template.blocks, appended])
+
+
 def build_uifont_package(
     template: UIFontContainer,
     font_configs: dict[int, UIFontBuildConfig],
@@ -260,11 +272,15 @@ def build_uifont_package(
     atlas_height: int,
     padding: int,
     progress_callback: ProgressCallback | None = None,
+    *,
+    priority: int | None = None,
 ) -> UIFontBuildResult:
     if atlas_width <= 0 or atlas_height <= 0:
         raise ValueError("Atlas size must be greater than zero.")
     if padding < 0:
         raise ValueError("Padding cannot be negative.")
+    if priority is not None and not 0 <= priority <= UIFONT_MAX_PRIORITY:
+        raise ValueError("UIFONT priority must be an unsigned 32-bit value.")
 
     rasterized_by_block: dict[int, tuple[list[RasterizedTemplateGlyph], freetype.Face | None]] = {}
     pack_inputs: list[RasterizedTemplateGlyph] = []
@@ -290,7 +306,7 @@ def build_uifont_package(
         config = font_configs.get(block.block_index)
         if config is None:
             raise ValueError(f"Missing build config for block {block.block_index} {block.name}.")
-        if not config.font_path:
+        if not config.font_path and not config.allow_bitmap_source:
             raise ValueError(f"Block {block.name} has no source font selected.")
         if config.pixel_size <= 0:
             raise ValueError(f"Block {block.name} has invalid pixel size {config.pixel_size}.")
@@ -298,41 +314,47 @@ def build_uifont_package(
         template_glyphs_by_codepoint = {glyph.codepoint: glyph for glyph in block.glyphs}
         selected_codepoints = _dedupe_codepoints(config.charset_codepoints)
 
-        face = freetype.Face(config.font_path)
-        face.set_pixel_sizes(0, config.pixel_size)
+        face = freetype.Face(config.font_path) if config.font_path else None
+        if face is not None:
+            face.set_pixel_sizes(0, config.pixel_size)
 
         block_glyphs: list[RasterizedTemplateGlyph] = []
         for glyph_index, codepoint in enumerate(selected_codepoints):
             original_template_glyph = template_glyphs_by_codepoint.get(codepoint)
-            template_glyph = original_template_glyph or _make_synthetic_template_glyph(block, codepoint)
-            char_index = face.get_char_index(codepoint)
-
-            if char_index == 0:
+            if face is None or face.get_char_index(codepoint) == 0:
                 if original_template_glyph is None:
+                    if face is None:
+                        raise ValueError(f"Select a source font for block {block.name} to add U+{codepoint:04X}.")
                     raise ValueError(
                         f"Source font for block {block.name} does not contain U+{codepoint:04X}, "
                         "and the template has no fallback glyph for that codepoint."
                     )
-                atlas_source_path = (
-                    template_glyph.nut1_path
-                    or template_glyph.atlas_path
-                    or template.nut1_path
-                    or template.atlas_path
-                )
-                if not atlas_source_path:
-                    raise ValueError(
-                        f"Template glyph U+{codepoint:04X} in block {block.name} has no atlas source path."
-                    )
-                if atlas_source_path not in template_atlas_images:
-                    template_atlas_images[atlas_source_path] = _load_template_atlas_image(atlas_source_path)
+                atlas_image = None
+                if original_template_glyph.ink_width_px > 0 and original_template_glyph.ink_height_px > 0:
+                    if config.allow_bitmap_source:
+                        page = original_template_glyph.atlas_page_index
+                        atlas_source_path = block.nut1_paths.get(page) or block.atlas_paths.get(page)
+                    else:
+                        atlas_source_path = (
+                            original_template_glyph.nut1_path or original_template_glyph.atlas_path
+                            or template.nut1_path or template.atlas_path
+                        )
+                    if not atlas_source_path:
+                        raise ValueError(
+                            f"Template glyph U+{codepoint:04X} in block {block.name} has no atlas source path."
+                        )
+                    if atlas_source_path not in template_atlas_images:
+                        template_atlas_images[atlas_source_path] = _load_template_atlas_image(atlas_source_path)
+                    atlas_image = template_atlas_images[atlas_source_path]
                 rasterized = _build_template_fallback_glyph(
                     block_index=block.block_index,
                     glyph_index=glyph_index,
-                    template_glyph=template_glyph,
-                    atlas_image=template_atlas_images[atlas_source_path],
+                    template_glyph=original_template_glyph,
+                    atlas_image=atlas_image,
                 )
                 fallback_glyph_count += 1
             else:
+                template_glyph = original_template_glyph or _make_synthetic_template_glyph(block, codepoint)
                 face.load_char(chr(codepoint), freetype.FT_LOAD_RENDER | freetype.FT_LOAD_TARGET_NORMAL)
                 slot = face.glyph
                 bitmap = slot.bitmap
@@ -362,7 +384,8 @@ def build_uifont_package(
             )
 
         block_glyphs = _order_glyphs_for_page_table(block_glyphs)
-        rasterized_by_block[block.block_index] = (block_glyphs, face)
+        metrics_face = None if config.preserve_template_metrics else face
+        rasterized_by_block[block.block_index] = (block_glyphs, metrics_face)
 
     current_step += 1
     _report_progress(progress_callback, current_step, total_steps, "Packing atlas pages...")
@@ -378,7 +401,7 @@ def build_uifont_package(
     )
     current_step += len(pack_inputs)
 
-    uifont_bytes = _build_uifont_bytes(template, rasterized_by_block, len(built_pages))
+    uifont_bytes = _build_uifont_bytes(template, rasterized_by_block, len(built_pages), priority)
     uitx_bytes = _build_uitx_bytes(template)
     preview_atlas = _build_preview_atlas_image(built_pages)
     preview_used_width = preview_atlas.width
@@ -517,6 +540,8 @@ def _pack_glyphs_into_pages(
             row_height = 0
 
         if cursor_y + rect_height > atlas_height:
+            if page_index == 0xFE:
+                raise ValueError("A UIFONT can store at most 255 atlas pages. Increase the atlas dimensions.")
             built_pages.append(
                 _build_generated_page(
                     template=template,
@@ -874,7 +899,7 @@ def _build_template_fallback_glyph(
     block_index: int,
     glyph_index: int,
     template_glyph: UIFontGlyph,
-    atlas_image: Image.Image,
+    atlas_image: Image.Image | None,
 ) -> RasterizedTemplateGlyph:
     return RasterizedTemplateGlyph(
         block_index=block_index,
@@ -890,7 +915,7 @@ def _build_template_fallback_glyph(
         bearing_y=template_glyph.ascent_px,
         advance_x=template_glyph.advance_x_px,
         bitmap_rows=[],
-        image=_extract_template_glyph_image(atlas_image, template_glyph),
+        image=_extract_template_glyph_image(atlas_image, template_glyph) if atlas_image is not None else None,
         reused_template=True,
     )
 
@@ -941,6 +966,7 @@ def _build_uifont_bytes(
     template: UIFontContainer,
     rasterized_by_block: dict[int, tuple[list[RasterizedTemplateGlyph], freetype.Face | None]],
     atlas_page_count: int,
+    priority: int | None = None,
 ) -> bytes:
     block_bodies: list[bytes] = []
     block_count = len(template.blocks)
@@ -959,7 +985,9 @@ def _build_uifont_bytes(
     header_prefix = bytearray(template.header_prefix[:0x0F])
     if len(header_prefix) < 0x0F:
         raise ValueError("Template UIFONT header prefix is shorter than 0x0F bytes.")
-    header_prefix[0x0D] = atlas_page_count & 0xFF
+    if priority is not None:
+        header_prefix[UIFONT_PRIORITY_OFFSET:UIFONT_PRIORITY_OFFSET + 4] = _be32(priority)
+    header_prefix[0x0D] = atlas_page_count
     data.extend(header_prefix)
     data.append(block_count & 0xFF)
     for block_offset in block_offsets:

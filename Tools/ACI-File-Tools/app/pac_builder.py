@@ -8,6 +8,7 @@ import struct
 from typing import Callable
 import zlib
 
+from app.aci_font_tools.uifont_archive import plan_atlas_metadata
 from app.pack_dates import PackDates, load_pack_dates
 from app.pac_parser import (
     _DPL_COMPRESS_TYPE_DEFLATE,
@@ -315,6 +316,8 @@ def _load_root_source(root_dir: Path) -> PACPackSource:
     root_ranges_raw = root_metadata.get("FHMMemoryRange[]", [])
     if not isinstance(root_ranges_raw, list):
         raise ValueError(f"FHMMemoryRange[] must be a JSON array in {root_metadata_path}.")
+    root_header_metadata.setdefault("OriginalMemoryRangeCount", root_header_metadata.get("MemoryRangeCount", len(root_ranges_raw)))
+    root_ranges = [_coerce_mapping(item, root_metadata_path) for item in root_ranges_raw]
     compression_headers_raw = root_metadata.get("DPLCompressionHeader[]", [])
     if not isinstance(compression_headers_raw, list):
         raise ValueError(f"DPLCompressionHeader[] must be a JSON array in {root_metadata_path}.")
@@ -332,7 +335,7 @@ def _load_root_source(root_dir: Path) -> PACPackSource:
             raise ValueError(f"Deleted root metadata points to a non-directory path: {root_dir}")
     else:
         _validate_directory_path(root_dir)
-        root_container = _scan_container(root_dir, root_dir)
+        root_container = _scan_container(root_dir, root_dir, root_ranges, {})
         total_file_count, total_container_count = _count_source_nodes(root_container)
         original_segment_order, original_segment_totals = _collect_segment_layout(root_container, use_current_sizes=False)
         warnings = _collect_pack_warnings(root_dir.name, root_container)
@@ -340,7 +343,7 @@ def _load_root_source(root_dir: Path) -> PACPackSource:
             _collect_missing_range_warnings(
                 root_dir.name,
                 root_container,
-                len(root_ranges_raw),
+                len(root_ranges),
             )
         )
 
@@ -349,7 +352,7 @@ def _load_root_source(root_dir: Path) -> PACPackSource:
         root_metadata_path=root_metadata_path,
         root_container=root_container,
         root_header_metadata=root_header_metadata,
-        root_ranges_metadata=[_coerce_mapping(item, root_metadata_path) for item in root_ranges_raw],
+        root_ranges_metadata=root_ranges,
         is_deleted=is_deleted,
         total_file_count=total_file_count,
         total_container_count=total_container_count,
@@ -405,7 +408,12 @@ def _build_archive_info(
 
     data_section_start = _DPL_HEADER_STRUCT.size + directory_size
     original_directory_size = sum(
-        _FHM_HEADER_STRUCT.size + len(root.root_ranges_metadata) * _PAC_MEMORY_RANGE_STRUCT.size
+        _FHM_HEADER_STRUCT.size
+        + _optional_int(
+            root.root_header_metadata.get("OriginalMemoryRangeCount", len(root.root_ranges_metadata)),
+            "OriginalMemoryRangeCount", root.root_metadata_path,
+        )
+        * _PAC_MEMORY_RANGE_STRUCT.size
         for root in source.roots
     )
     original_data_section_start = _DPL_HEADER_STRUCT.size + original_directory_size
@@ -508,7 +516,6 @@ def _build_root_info(
         )
 
     header_meta = source.root_header_metadata
-    range_types = _range_types_by_index(source)
     original_header_sizes = {
         0: _optional_int(header_meta.get("CPUMemorySize"), "CPUMemorySize", source.root_metadata_path),
         1: _optional_int(header_meta.get("GPUMemorySize"), "GPUMemorySize", source.root_metadata_path),
@@ -663,7 +670,7 @@ def _build_range_infos(
     root_hash_id: int,
 ) -> list[BuiltPACRangeInfo]:
     original_ranges = source.root_ranges_metadata
-    range_types = _range_types_by_index(source)
+    range_types = range_types_by_index(source)
     if source.root_container is None:
         raise ValueError(f"{source.root_dir.name}: non-deleted root is missing a source container.")
     range_totals = _collect_range_payload_totals(
@@ -783,7 +790,7 @@ def _build_compression_block(
 
 
 def _build_deleted_range_infos(source: PACPackSource, root_hash_id: int) -> list[BuiltPACRangeInfo]:
-    range_types = _range_types_by_index(source)
+    range_types = range_types_by_index(source)
     range_infos: list[BuiltPACRangeInfo] = []
     for index, range_meta in enumerate(source.root_ranges_metadata):
         original_size = _require_int(range_meta, "Size", source.root_metadata_path)
@@ -974,21 +981,18 @@ def _infer_orphan_range_memory_types(source: PACPackSource) -> list[int]:
     return types
 
 
-def _range_types_by_index(source: PACPackSource) -> dict[int, int]:
+def range_types_by_index(source: PACPackSource) -> dict[int, int]:
     explicit_types: dict[int, int] = {}
-    has_explicit_types = True
     for index, range_meta in enumerate(source.root_ranges_metadata):
         memory_type = range_meta.get("MemoryType")
-        if not isinstance(memory_type, int):
-            has_explicit_types = False
-            break
-        explicit_types[index] = memory_type
+        if isinstance(memory_type, int):
+            explicit_types[index] = memory_type
 
-    if has_explicit_types:
+    if len(explicit_types) == len(source.root_ranges_metadata):
         return explicit_types
 
     inferred_types = _infer_orphan_range_memory_types(source)
-    return {index: inferred_types[index] for index in range(len(source.root_ranges_metadata))}
+    return dict(enumerate(inferred_types)) | explicit_types
 
 
 def _build_layout(
@@ -1117,21 +1121,28 @@ def _write_payloads(buffer: bytearray, container: PACContainerSource) -> None:
         _write_payloads(buffer, child_container)
 
 
-def _scan_container(path: Path, root: Path) -> PACContainerSource:
+def _scan_container(
+    path: Path, root: Path, ranges: list[dict[str, object]], atlas_metadata: dict[Path, dict[str, object]],
+) -> PACContainerSource:
     relative_path = path.relative_to(root).as_posix() if path != root else ""
     entries: list[PACEntrySource] = []
+    children = sorted(path.iterdir(), key=lambda item: (item.name.casefold(), item.name))
+    font = next((child for child in children if child.name == "0.uifont" and child.is_file()), None)
+    if font is not None and not font.is_symlink():
+        atlas_metadata.update(plan_atlas_metadata(font, path, ranges))
 
-    for child in sorted(path.iterdir(), key=lambda item: (item.name.casefold(), item.name)):
+    for child in children:
         if child.name.endswith(".metadata.json"):
             continue
         if child.is_symlink():
             raise ValueError(f"Symbolic links are not supported inside PAC packer source trees: {child}")
 
         metadata_path = _entry_metadata_path(child)
-        if not metadata_path.is_file():
-            raise FileNotFoundError(f"Metadata sidecar is missing for {child}. Expected {metadata_path.name}.")
-
-        metadata = _read_json(metadata_path)
+        metadata = atlas_metadata.get(metadata_path)
+        if metadata is None:
+            if not metadata_path.is_file():
+                raise FileNotFoundError(f"Metadata sidecar is missing for {child}. Expected {metadata_path.name}.")
+            metadata = _read_json(metadata_path)
         header_meta = _require_mapping(metadata, "FHMItemHeader", metadata_path)
         item_index = _require_int(header_meta, "Index", metadata_path)
         item_type = _require_int(header_meta, "ItemType", metadata_path)
@@ -1166,7 +1177,7 @@ def _scan_container(path: Path, root: Path) -> PACContainerSource:
                     display_name=child.name,
                     relative_path=child_relative,
                     item_type=item_type,
-                    child_container=_scan_container(child, root),
+                    child_container=_scan_container(child, root, ranges, atlas_metadata),
                 )
             )
             continue
