@@ -264,6 +264,45 @@ def append_font_block(template: UIFontContainer, block: UIFontBlock) -> UIFontCo
     return replace(template, blocks=[*template.blocks, appended])
 
 
+def _open_template_face(block: UIFontBlock, config: UIFontBuildConfig) -> freetype.Face | None:
+    if not config.font_path and not config.allow_bitmap_source:
+        raise ValueError(f"Block {block.name} has no source font selected.")
+    if config.pixel_size <= 0:
+        raise ValueError(f"Block {block.name} has invalid pixel size {config.pixel_size}.")
+    face = freetype.Face(config.font_path) if config.font_path else None
+    if face is not None:
+        face.set_pixel_sizes(0, config.pixel_size)
+    return face
+
+
+def _needs_template_glyph(face: freetype.Face | None, codepoint: int) -> bool:
+    return face is None or face.get_char_index(codepoint) == 0
+
+
+def find_unavailable_codepoints(
+    template: UIFontContainer,
+    font_configs: dict[int, UIFontBuildConfig],
+    progress_callback: ProgressCallback | None = None,
+) -> dict[int, set[int]]:
+    blocks = [
+        (block, config)
+        for block in template.blocks if block.has_embedded_glyphs
+        if (config := font_configs.get(block.block_index)) is not None and config.font_path
+    ]
+    total = sum(len(config.charset_codepoints) for _, config in blocks)
+    checked = 0
+    unavailable: dict[int, set[int]] = {}
+    for block, config in blocks:
+        face = _open_template_face(block, config)
+        fallback_codepoints = {glyph.codepoint for glyph in block.glyphs}
+        for codepoint in config.charset_codepoints:
+            if codepoint not in fallback_codepoints and _needs_template_glyph(face, codepoint):
+                unavailable.setdefault(block.block_index, set()).add(codepoint)
+            checked += 1
+            _report_progress(progress_callback, checked, total, f"Checking {block.name}")
+    return unavailable
+
+
 def build_uifont_package(
     template: UIFontContainer,
     font_configs: dict[int, UIFontBuildConfig],
@@ -306,22 +345,15 @@ def build_uifont_package(
         config = font_configs.get(block.block_index)
         if config is None:
             raise ValueError(f"Missing build config for block {block.block_index} {block.name}.")
-        if not config.font_path and not config.allow_bitmap_source:
-            raise ValueError(f"Block {block.name} has no source font selected.")
-        if config.pixel_size <= 0:
-            raise ValueError(f"Block {block.name} has invalid pixel size {config.pixel_size}.")
+        face = _open_template_face(block, config)
 
         template_glyphs_by_codepoint = {glyph.codepoint: glyph for glyph in block.glyphs}
         selected_codepoints = _dedupe_codepoints(config.charset_codepoints)
 
-        face = freetype.Face(config.font_path) if config.font_path else None
-        if face is not None:
-            face.set_pixel_sizes(0, config.pixel_size)
-
         block_glyphs: list[RasterizedTemplateGlyph] = []
         for glyph_index, codepoint in enumerate(selected_codepoints):
             original_template_glyph = template_glyphs_by_codepoint.get(codepoint)
-            if face is None or face.get_char_index(codepoint) == 0:
+            if _needs_template_glyph(face, codepoint):
                 if original_template_glyph is None:
                     if face is None:
                         raise ValueError(f"Select a source font for block {block.name} to add U+{codepoint:04X}.")
@@ -354,6 +386,7 @@ def build_uifont_package(
                 )
                 fallback_glyph_count += 1
             else:
+                assert face is not None
                 template_glyph = original_template_glyph or _make_synthetic_template_glyph(block, codepoint)
                 face.load_char(chr(codepoint), freetype.FT_LOAD_RENDER | freetype.FT_LOAD_TARGET_NORMAL)
                 slot = face.glyph

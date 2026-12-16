@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
+from itertools import chain
 import json
 from pathlib import Path
 import re
@@ -20,6 +21,7 @@ PLACEHOLDER_PATTERN = re.compile(r"\[\[U\+([0-9A-Fa-f]{1,6})\]\]")
 class ACETextJsonImport:
     source_file: str
     values_by_hash: dict[int, dict[str, list[int]]]
+    values_by_text_index: dict[int, dict[str, list[int]]] = field(default_factory=dict)
 
 
 def _iter_utf16_code_unit_tokens_from_text(text: str) -> list[tuple[int, ...]]:
@@ -110,7 +112,7 @@ def _build_paratranz_translation_charset_code_units_for_keys(
 def _build_charset_code_units_from_import(imported: ACETextJsonImport) -> list[int]:
     seen_code_units: set[int] = set()
     charset_code_units: list[int] = []
-    for values_by_language in imported.values_by_hash.values():
+    for values_by_language in chain(imported.values_by_hash.values(), imported.values_by_text_index.values()):
         for code_units in values_by_language.values():
             _append_code_units_deduplicated(charset_code_units, seen_code_units, code_units)
     return charset_code_units
@@ -392,7 +394,7 @@ def load_ace_text_paratranz_import(
         raise ValueError("ACEText ParaTranz import expects an array of objects.")
 
     entry_by_key = {key: entry for key, entry in build_ace_text_export_entries(template)}
-    values_by_hash: dict[int, dict[str, list[int]]] = {}
+    values_by_text_index: dict[int, dict[str, list[int]]] = {}
 
     for item_index, item in enumerate(payload):
         if not isinstance(item, dict):
@@ -420,12 +422,13 @@ def load_ace_text_paratranz_import(
             continue
 
         imported_values = {target_language: code_units}
-        previous = values_by_hash.get(entry.hash_value)
+        # Exported keys distinguish repeated hashes that point to different texts.
+        previous = values_by_text_index.get(entry.text_index)
         if previous is not None and previous != imported_values:
-            raise ValueError(f"ACEText ParaTranz contains conflicting duplicate keys for hash 0x{entry.hash_value:08X}.")
-        values_by_hash[entry.hash_value] = imported_values
+            raise ValueError(f"ACEText ParaTranz key {key!r} conflicts with another value for text index {entry.text_index}.")
+        values_by_text_index[entry.text_index] = imported_values
 
-    return ACETextJsonImport(source_file=str(source_path), values_by_hash=values_by_hash)
+    return ACETextJsonImport(source_file=str(source_path), values_by_hash={}, values_by_text_index=values_by_text_index)
 
 
 def build_ace_text_from_json(
@@ -471,37 +474,7 @@ def build_ace_text_from_paratranz_json(
 
 def build_ace_text_binary(template: ACETextContainer, imported: ACETextJsonImport) -> bytes:
     language_names = [language.name for language in template.languages]
-    template_entries_by_hash = {entry.hash_value: entry for entry in template.entries}
-    unknown_hashes = sorted(set(imported.values_by_hash) - set(template_entries_by_hash))
-    if unknown_hashes:
-        preview = ", ".join(f"0x{hash_value:08X}" for hash_value in unknown_hashes[:8])
-        if len(unknown_hashes) > 8:
-            preview += f", ... ({len(unknown_hashes)} total)"
-        raise ValueError(f"ACEText JSON contains hashes not present in the template: {preview}")
-
-    text_values_by_index = _read_template_text_values(template)
-    override_owners: dict[tuple[int, str], int] = {}
-
-    for hash_value, imported_values in imported.values_by_hash.items():
-        entry = template_entries_by_hash[hash_value]
-        text_values = text_values_by_index[entry.text_index]
-        for language_name, code_units in imported_values.items():
-            if language_name not in language_names:
-                raise ValueError(
-                    f"ACEText JSON entry 0x{hash_value:08X} uses language {language_name!r}, "
-                    "which is not present in the template language table."
-                )
-            owner_key = (entry.text_index, language_name)
-            previous_owner = override_owners.get(owner_key)
-            previous_value = text_values.get(language_name, [])
-            if previous_owner is not None and previous_owner != hash_value and previous_value != code_units:
-                raise ValueError(
-                    "ACEText JSON contains conflicting values for "
-                    f"text index {entry.text_index} language {language_name!r} "
-                    f"via hashes 0x{previous_owner:08X} and 0x{hash_value:08X}."
-                )
-            text_values[language_name] = list(code_units)
-            override_owners[owner_key] = hash_value
+    text_values_by_index = _read_imported_text_values(template, imported)
 
     language_count = len(template.languages)
     text_count = len(template.texts)
@@ -603,6 +576,41 @@ def _read_template_text_values(template: ACETextContainer) -> dict[int, dict[str
     return values_by_index
 
 
+def _read_imported_text_values(
+    template: ACETextContainer, imported: ACETextJsonImport,
+) -> dict[int, dict[str, list[int]]]:
+    text_indices_by_hash = {entry.hash_value: entry.text_index for entry in template.entries}
+    unknown_hashes = sorted(set(imported.values_by_hash) - set(text_indices_by_hash))
+    if unknown_hashes:
+        preview = ", ".join(f"0x{hash_value:08X}" for hash_value in unknown_hashes[:8])
+        if len(unknown_hashes) > 8:
+            preview += f", ... ({len(unknown_hashes)} total)"
+        raise ValueError(f"ACEText JSON contains hashes not present in the template: {preview}")
+
+    text_values_by_index = _read_template_text_values(template)
+    language_names = {language.name for language in template.languages}
+    overrides = chain(
+        ((text_indices_by_hash[hash_value], values) for hash_value, values in imported.values_by_hash.items()),
+        imported.values_by_text_index.items(),
+    )
+    applied: dict[tuple[int, str], list[int]] = {}
+    for text_index, values in overrides:
+        if text_index not in text_values_by_index:
+            raise ValueError(f"ACEText JSON refers to text index {text_index}, which is absent from the template.")
+        for language_name, code_units in values.items():
+            if language_name not in language_names:
+                raise ValueError(f"ACEText JSON uses language {language_name!r}, which is absent from the template.")
+            key = (text_index, language_name)
+            previous = applied.get(key)
+            if previous is not None and previous != code_units:
+                raise ValueError(
+                    f"ACEText JSON contains conflicting values for text index {text_index} language {language_name!r}."
+                )
+            applied[key] = code_units
+            text_values_by_index[text_index][language_name] = list(code_units)
+    return text_values_by_index
+
+
 def _validate_rebuilt_ace_text(
     rebuilt_path: Path,
     template: ACETextContainer,
@@ -619,19 +627,10 @@ def _validate_rebuilt_ace_text(
     if len(template.texts) != len(rebuilt.texts) or len(template.entries) != len(rebuilt.entries):
         raise ValueError("Rebuilt ACEText entry counts do not match the template.")
 
-    expected_text_values = _read_template_text_values(template)
-    template_entries_by_hash = {entry.hash_value: entry for entry in template.entries}
-    for hash_value, imported_values in imported.values_by_hash.items():
-        entry = template_entries_by_hash[hash_value]
-        text_values = expected_text_values[entry.text_index]
-        for language_name, code_units in imported_values.items():
-            text_values[language_name] = list(code_units)
-
-    rebuilt_entries_by_hash = {entry.hash_value: entry for entry in rebuilt.entries}
-    for template_entry in template.entries:
-        rebuilt_entry = rebuilt_entries_by_hash.get(template_entry.hash_value)
-        if rebuilt_entry is None:
-            raise ValueError(f"Rebuilt ACEText is missing hash 0x{template_entry.hash_value:08X}.")
+    expected_text_values = _read_imported_text_values(template, imported)
+    for template_entry, rebuilt_entry in zip(template.entries, rebuilt.entries, strict=True):
+        if rebuilt_entry.hash_value != template_entry.hash_value:
+            raise ValueError(f"Rebuilt ACEText changed hash 0x{template_entry.hash_value:08X}.")
         if rebuilt_entry.hash_label != template_entry.hash_label:
             raise ValueError(f"Rebuilt ACEText changed hash label for 0x{template_entry.hash_value:08X}.")
         if rebuilt_entry.text_index != template_entry.text_index:

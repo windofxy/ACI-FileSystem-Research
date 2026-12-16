@@ -14,7 +14,8 @@ from app.aci_font_tools.ace_text_charset import replace_ace_text_codepoints, rep
 from app.aci_font_tools.atlas_generator import AtlasResult, build_ascii_charset, generate_atlas, save_result
 from app.aci_font_tools.uifont_archive import plan_atlas_metadata
 from app.aci_font_tools.uifont_builder import (
-    UIFontBuildConfig, UIFontBuildResult, append_font_block, build_uifont_package, save_uifont_package,
+    UIFontBuildConfig, UIFontBuildResult, append_font_block, build_uifont_package, find_unavailable_codepoints,
+    save_uifont_package,
 )
 from app.aci_font_tools.uifont_parser import (
     UIFONT_PRIORITY_OFFSET, UIFontBlock, UIFontContainer, be32, next_uifont_priority, parse_uifont,
@@ -247,6 +248,11 @@ class UIFontCreatePage:
                     ui.button('Reset charset', on_click=self.reset_charset).props('flat')
                 self.charset_table = EntryTable((('codepoint', 'Codepoint'), ('glyph', 'Glyph')), self.select_codepoint)
             with ui.column().classes('panel min-w-0 gap-3'):
+                with ui.row().classes('w-full justify-end'):
+                    ui.button(
+                        'Remove Unavailable Codepoint',
+                        on_click=self.remove_unavailable_codepoints,
+                    ).props('outline no-caps')
                 with ui.row().classes('w-full items-center gap-2'):
                     ui.label('Atlas preview').classes('panel-title grow')
                     ui.button('Generate preview', on_click=self.generate).props('unelevated')
@@ -706,13 +712,26 @@ class UIFontCreatePage:
             return self.ace_text_reference.value.strip(), self.tss_reference.value.strip()
         return '', ''
 
+    def preview_template(self) -> UIFontContainer | None:
+        template = self.template
+        if self.template_path.value.strip() and (
+            template is None or local_path(self.template_path.value).resolve() != Path(template.source_file).resolve()
+        ):
+            raise ValueError('Load the selected UIFONT template first.')
+        return template
+
+    def preview_font_configs(self) -> dict[int, UIFontBuildConfig]:
+        return {
+            key: replace(
+                config, font_path=str(local_path(config.font_path)) if config.font_path else '',
+                charset_codepoints=config.charset_codepoints.copy(),
+            )
+            for key, config in self.configs.items()
+        }
+
     async def generate(self) -> None:
         try:
-            template = self.template
-            if self.template_path.value.strip() and (
-                template is None or local_path(self.template_path.value).resolve() != Path(template.source_file).resolve()
-            ):
-                raise ValueError('Load the selected UIFONT template first.')
+            template = self.preview_template()
             output = local_path(self.output.value)
             reference, tss_reference = self.priority_reference_paths()
             if (reference or tss_reference) and template is None:
@@ -722,13 +741,7 @@ class UIFontCreatePage:
             signature = self.build_signature()
             width, height, padding = signature[:3]
             font = local_path(self.font.value) if template is None else None
-            configs = {
-                key: replace(
-                    config, font_path=str(local_path(config.font_path)) if config.font_path else '',
-                    charset_codepoints=config.charset_codepoints.copy(),
-                )
-                for key, config in self.configs.items()
-            }
+            configs = self.preview_font_configs()
             charset = ''.join(chr(value) for value in self.charset)
             pixel_size = int(self.pixel_size.value or 0)
         except ValueError as error:
@@ -785,6 +798,52 @@ class UIFontCreatePage:
                 write_json(FONT_CONFIG, payload)
             except OSError as error:
                 self.status.set_text(f'Atlas preview ready · presets could not be saved: {error}')
+
+    async def remove_unavailable_codepoints(self) -> None:
+        title = 'Remove Unavailable Codepoint'
+        preset = self.active_preset
+        try:
+            template = self.preview_template()
+            if template is None:
+                raise ValueError('Load a UIFONT template first.')
+            signature = self.build_signature()
+            configs = self.preview_font_configs()
+        except ValueError as error:
+            show_error(title, str(error))
+            return
+        removed = await self.tasks.run(
+            title, lambda report: find_unavailable_codepoints(template, configs, report), cancellable=True,
+        )
+        if removed is None:
+            return
+        if self.active_preset != preset or self.template is not template or self.build_signature() != signature:
+            show_error(title, 'The font settings changed during the check. Run it again.')
+            return
+        for index, codepoints in removed.items():
+            config = self.configs[index]
+            config.charset_codepoints = [value for value in config.charset_codepoints if value not in codepoints]
+        if self.active_block in removed:
+            self.set_charset(self.configs[self.active_block].charset_codepoints)
+        if removed:
+            self.invalidate_preview()
+        count = sum(map(len, removed.values()))
+        summary = (
+            f'Removed {count:,} codepoints from {len(removed):,} font blocks.'
+            if removed else 'No unavailable codepoints found.'
+        )
+        self.status.set_text(summary)
+        with ui.dialog() as dialog, ui.card().classes('operation-card'):
+            ui.label(title).classes('panel-title')
+            ui.label(summary)
+            if removed:
+                with ui.scroll_area().classes('w-full h-64'):
+                    for index, codepoints in removed.items():
+                        name = self.configs[index].font_name
+                        ui.label(f'{index} · {name} ({len(codepoints):,})').classes('font-semibold')
+                        ui.label(', '.join(map(codepoint_label, sorted(codepoints)))).classes('muted break-words pb-3')
+            ui.button('Close', on_click=dialog.close).props('flat').classes('self-end')
+        dialog.on('hide', dialog.delete)
+        dialog.open()
 
     async def save(self) -> None:
         result = self.result
