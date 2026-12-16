@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import date
 import re
 
-from aci_text_tools.ace_table_parser import decode_packed_time, encode_packed_time
+from app.aci_text_tools.ace_table_parser import decode_packed_time, encode_packed_time
 
 
 def decode_date(value: int) -> str:

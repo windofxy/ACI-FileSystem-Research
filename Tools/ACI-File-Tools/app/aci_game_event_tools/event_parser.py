@@ -8,8 +8,8 @@ import json
 from pathlib import Path
 import re
 
-from aci_text_tools.ace_table_parser import ACETableColumn, ACETableRow, LVSTColumnType, parse_ace_table_bytes
-from aci_text_tools.ace_text_parser import ACETextEntry, parse_ace_text
+from app.aci_text_tools.ace_table_parser import ACETableColumn, ACETableRow, LVSTColumnType, parse_ace_table_bytes
+from app.aci_text_tools.ace_text_parser import ACETextEntry, parse_ace_text
 from .event_time import EventWindow
 from .tss_runtime import PACKAGE_NAME, TSS_PROFILES, TssRoot, package_number, path_root, read_tss_roots, resolve_tss_roots
 

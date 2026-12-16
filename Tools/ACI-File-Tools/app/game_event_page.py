@@ -4,10 +4,10 @@ from pathlib import Path
 
 from nicegui import ui
 
-from aci_game_event_tools.event_edits import EventRowKey, export_events, export_targets, row_key
-from aci_game_event_tools.event_parser import EVENT_KINDS, EventDataset, EventRow, RuntimeEvents, hash_text, load_events
-from aci_game_event_tools.event_time import EventWindow, parse_window
-from aci_game_event_tools.tss_runtime import TSS_PROFILE_LABELS, package_number, suggest_tss_profile
+from app.aci_game_event_tools.event_edits import EventRowKey, export_events, export_targets, row_key
+from app.aci_game_event_tools.event_parser import EVENT_KINDS, EventDataset, EventRow, RuntimeEvents, hash_text, load_events
+from app.aci_game_event_tools.event_time import EventWindow, parse_window
+from app.aci_game_event_tools.tss_runtime import TSS_PROFILE_LABELS, package_number, suggest_tss_profile
 from app.ui_common import OUTPUT_DIR, EntryTable, Tasks, columns, confirm, key_values, local_path, path_field, pick_path, show_error
 
 

@@ -5,13 +5,13 @@ from pathlib import Path
 
 from nicegui import ui
 
-from aci_text_tools.ace_text_builder import (
+from app.aci_text_tools.ace_text_builder import (
     build_ace_text_from_paratranz_json,
     build_applied_paratranz_translation_charset_code_units_partitioned,
     build_default_paratranz_translation_charset_path,
     export_utf16be_charset_code_units,
 )
-from aci_text_tools.ace_text_parser import parse_ace_text
+from app.aci_text_tools.ace_text_parser import parse_ace_text
 from app.localization import CONFIG_DIR, choose_output, read_json, write_file, write_json
 from app.text_pages import is_act_file
 from app.ui_common import OUTPUT_DIR, Tasks, confirm, local_path, path_field, pick_path, show_error

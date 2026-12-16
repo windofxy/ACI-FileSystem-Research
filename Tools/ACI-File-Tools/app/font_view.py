@@ -8,8 +8,8 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 from nicegui import background_tasks, run, ui
 
-from aci_font_tools.nut_tools import load_nut_image
-from aci_font_tools.uifont_parser import UIFontGlyph, parse_uifont
+from app.aci_font_tools.nut_tools import load_nut_image
+from app.aci_font_tools.uifont_parser import UIFontGlyph, parse_uifont
 from app.ui_common import EntryTable, Tasks, key_values, local_path, path_field, show_error
 
 

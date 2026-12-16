@@ -7,11 +7,11 @@ from tempfile import TemporaryDirectory
 
 from nicegui import ui
 
-from aci_font_tools.atlas_generator import AtlasResult, build_ascii_charset, generate_atlas, save_result
-from aci_font_tools.uifont_builder import (
+from app.aci_font_tools.atlas_generator import AtlasResult, build_ascii_charset, generate_atlas, save_result
+from app.aci_font_tools.uifont_builder import (
     UIFontBuildConfig, UIFontBuildResult, _is_cjk_or_kana_codepoint, build_uifont_package, save_uifont_package,
 )
-from aci_font_tools.uifont_parser import parse_uifont
+from app.aci_font_tools.uifont_parser import parse_uifont
 from app.font_view import codepoint_label, glyph_char, image_url
 from app.localization import CONFIG_DIR, choose_output, read_json, write_json
 from app.ui_common import OUTPUT_DIR, EntryTable, Tasks, confirm, key_values, local_path, path_field, pick_path, show_error

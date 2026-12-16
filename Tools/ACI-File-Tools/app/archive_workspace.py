@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
 
-from aci_game_event_tools.tss_runtime import TSS_PROFILES, runtime_package_slot
+from app.aci_game_event_tools.tss_runtime import TSS_PROFILES, runtime_package_slot
 from app.fhm_precedence import TSS_PRIORITY
 from app.pac_parser import (
     DPLCompressionHeader,

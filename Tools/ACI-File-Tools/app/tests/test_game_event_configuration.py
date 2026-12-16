@@ -6,13 +6,13 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from aci_game_event_tools.event_edits import export_events, row_key
-from aci_game_event_tools.event_parser import load_events
-from aci_game_event_tools.event_time import parse_window
-from aci_game_event_tools.tss_runtime import TSS_PROFILE_LABELS, suggest_tss_profile
-from aci_text_tools.ace_table_builder import export_edited_ace_table
-from aci_text_tools.ace_table_parser import LVSTColumnType, parse_ace_table
-from aci_text_tools.ace_text_parser import ACETextEntry
+from app.aci_game_event_tools.event_edits import export_events, row_key
+from app.aci_game_event_tools.event_parser import load_events
+from app.aci_game_event_tools.event_time import parse_window
+from app.aci_game_event_tools.tss_runtime import TSS_PROFILE_LABELS, suggest_tss_profile
+from app.aci_text_tools.ace_table_builder import export_edited_ace_table
+from app.aci_text_tools.ace_table_parser import LVSTColumnType, parse_ace_table
+from app.aci_text_tools.ace_text_parser import ACETextEntry
 
 
 def lvst(columns):
@@ -169,7 +169,7 @@ class GameEventConfigurationTest(unittest.TestCase):
             label = path.parents[1].name
             return SimpleNamespace(entries=[ACETextEntry(1, 'DropTitle', 0, 0, '', 0, [], {'US': label}, {})])
 
-        with patch('aci_game_event_tools.event_parser.parse_ace_text', side_effect=read_act):
+        with patch('app.aci_game_event_tools.event_parser.parse_ace_text', side_effect=read_act):
             dataset = load_events(unpack)
         self.assertEqual(dataset.rows['Drop schedules'][0].title.us, data_package.name)
         runtime = dataset.runtime_view('regions_1_3_4')

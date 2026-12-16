@@ -18,6 +18,8 @@ py -3.11 -m venv .venv
 
 Use `run_with_console.bat` to see startup and operation logs. To open the same interface in your browser, run `run_with_console.bat --browser`. The server listens on `127.0.0.1` in either mode and reads and writes local paths.
 
+Run the tests from `Tools/ACI-File-Tools` with `.\.venv\Scripts\python.exe -m unittest discover -s app/tests -t . -v`. See [AGENTS.md](AGENTS.md) for the source layout and development commands.
+
 For PAC and TSS rebuilds, keep the exported `*.metadata.json` files alongside their folders and payloads. FHM Packer takes a regular folder tree and builds files and nested folders into a standalone FHM.
 
 **PAC/TSS Packer** previews one exported archive folder. Enter a file path in **Output path**, then click **Pack PAC** or **Pack TSS** to write one file with the selected extension. For example, `C:\output\custom.pac` produces `custom.tss` in the same location when you click **Pack TSS**. To rebuild a package from a group of exported TSS packages, select that package's source folder.
@@ -28,7 +30,7 @@ The optional **PAC reference folder** and **TSS reference folder** both contribu
 
 To build a smaller overlay, enable **Compact TSS diff (use original reference archives)** and point the reference fields at the original archives. The preview lists the changed and new FHM roots. The packer writes those roots in full, preserves explicit deletion markers where they differ from the original, and places compressed data directly after the new DPL directory. [Comparison rules and slot 15 test results](Docs/Game_Event_Configuration.md#紧凑差分-tss)
 
-**Fonts** includes UIFONT View for inspecting glyphs and NUT atlases, and UIFONT Create for standalone atlas generation and template-based UIFONT, UITX and NUT rebuilds. Keep the template's sibling assets in their exported directory tree. The app bundles Microsoft DirectXTex's `texconv.exe` for DXT5 conversion. [DirectXTex license](Tools/ACI-File-Tools/thirdparty/DirectXTex-LICENSE.txt)
+**Fonts** includes UIFONT View for inspecting glyphs and NUT atlases, and UIFONT Create for standalone atlas generation and template-based UIFONT, UITX and NUT rebuilds. Keep the template's sibling assets in their exported directory tree. The app bundles Microsoft DirectXTex's `texconv.exe` for DXT5 conversion. [DirectXTex license](Tools/ACI-File-Tools/app/thirdparty/DirectXTex-LICENSE.txt)
 
 **Text** includes ACT viewing, JSON and ParaTranz conversion, batch translation with UTF-16BE charset exports, and ACETable viewing, editing and LVST export.
 

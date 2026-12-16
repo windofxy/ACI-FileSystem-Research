@@ -4,7 +4,7 @@ from pathlib import Path
 
 from nicegui import ui
 
-from aci_game_event_tools.tss_runtime import TSS_PROFILE_LABELS, TSS_PROFILES
+from app.aci_game_event_tools.tss_runtime import TSS_PROFILE_LABELS, TSS_PROFILES
 from app.archive_workspace import ArchiveReader, ArchiveWorkspace, ContainerView, Entry, Location
 from app.pac_parser import build_fhm_item_metadata, build_root_fhm_metadata, format_ace_date, format_ace_date_rev, list_resource_type_infos
 from app.ui_common import (

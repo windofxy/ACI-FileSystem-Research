@@ -5,7 +5,7 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from aci_text_tools.ace_table_parser import LVST_COLUMN_INFO_SIZE, parse_ace_table_bytes
+from app.aci_text_tools.ace_table_parser import LVST_COLUMN_INFO_SIZE, parse_ace_table_bytes
 from .event_parser import EventDataset, EventRow
 from .event_time import EventWindow
 

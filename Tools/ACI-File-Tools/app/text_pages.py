@@ -5,14 +5,14 @@ from pathlib import Path
 
 from nicegui import ui
 
-from aci_text_tools.ace_table_builder import export_edited_ace_table, summarize_ace_table_builder_support, validate_ace_table_edits
-from aci_text_tools.ace_table_parser import ace_table_display_mode_labels, export_ace_table_json, format_ace_table_cell_display, parse_ace_table
-from aci_text_tools.ace_text_builder import (
+from app.aci_text_tools.ace_table_builder import export_edited_ace_table, summarize_ace_table_builder_support, validate_ace_table_edits
+from app.aci_text_tools.ace_table_parser import ace_table_display_mode_labels, export_ace_table_json, format_ace_table_cell_display, parse_ace_table
+from app.aci_text_tools.ace_text_builder import (
     build_ace_text_from_json, build_ace_text_from_paratranz_json,
     build_applied_paratranz_translation_charset_code_units, build_default_paratranz_translation_charset_path,
     export_utf16be_charset_code_units,
 )
-from aci_text_tools.ace_text_parser import (
+from app.aci_text_tools.ace_text_parser import (
     build_ace_text_export_entries, export_ace_text_json, export_ace_text_paratranz_json,
     export_ace_text_total_json, export_ace_text_total_paratranz_json, parse_ace_text,
 )
