@@ -3,6 +3,7 @@ from pathlib import Path
 
 from nicegui import ui
 
+from app.ace_text_merge_page import ACETextMergePage
 from app.diff_page import DiffPage
 from app.explorer import ExplorerPage
 from app.font_create import UIFontCreatePage
@@ -25,6 +26,7 @@ TOOLS = {
     'UIFont Create': ('format_size', 'Create a standalone atlas or rebuild a UIFONT package from a template.'),
     'ACEText View': ('subtitles', 'Inspect ACT strings and convert between ACT, JSON and ParaTranz.'),
     'ACEText Translate': ('translate', 'Apply ParaTranz translations to multiple ACTs and export UTF-16BE charsets.'),
+    'ACEText Merge': ('merge', 'Merge translated ACT entries into a shared ACT and optionally restore the originals.'),
     'ACETable View': ('table_rows', 'Inspect LVST rows and columns and export JSON.'),
     'ACETable Edit': ('edit_note', 'Edit LVST cells, validate their encoding and export a rebuilt table.'),
     'Game Events': ('event_available', 'Compare TSS event configuration and edit activity windows.'),
@@ -78,6 +80,8 @@ def index() -> None:
                     ACETextPage(tasks)
                 elif name == 'ACEText Translate':
                     TranslationPage(tasks)
+                elif name == 'ACEText Merge':
+                    ACETextMergePage(tasks)
                 elif name == 'ACETable View':
                     table_viewer = ACETablePage(tasks, edit=False, open_editor=open_table_editor)
                 elif name == 'ACETable Edit':
@@ -100,7 +104,7 @@ def index() -> None:
             ('Compare', ('PAC Diff',)),
             ('Events', ('Game Events',)),
             ('Fonts', ('UIFont View', 'UIFont Create')),
-            ('Text', ('ACEText View', 'ACEText Translate', 'ACETable View', 'ACETable Edit')),
+            ('Text', ('ACEText View', 'ACEText Translate', 'ACEText Merge', 'ACETable View', 'ACETable Edit')),
         ):
             with ui.column().classes('nav-group w-full gap-1'):
                 ui.label(group).classes('nav-title')

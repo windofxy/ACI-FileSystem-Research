@@ -382,7 +382,11 @@ def _decode_utf16be_code_units_for_view(code_units: list[int]) -> str:
 
 def parse_ace_text(path: str | Path) -> ACETextContainer:
     source_path = Path(path)
-    data = source_path.read_bytes()
+    return parse_ace_text_data(source_path.read_bytes(), source_path)
+
+
+def parse_ace_text_data(data: bytes, source: str | Path) -> ACETextContainer:
+    source_path = Path(source)
     if len(data) < ACT_HEADER_SIZE:
         raise ValueError(f"{source_path.name} is too small to be a valid ACEText file.")
 

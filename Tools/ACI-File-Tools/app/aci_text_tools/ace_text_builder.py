@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from itertools import chain
@@ -472,9 +472,15 @@ def build_ace_text_from_paratranz_json(
     return destination
 
 
-def build_ace_text_binary(template: ACETextContainer, imported: ACETextJsonImport) -> bytes:
+def build_ace_text_binary(
+    template: ACETextContainer,
+    imported: ACETextJsonImport,
+    *,
+    absent_values: Collection[tuple[int, str]] = (),
+    template_data: bytes | None = None,
+) -> bytes:
     language_names = [language.name for language in template.languages]
-    text_values_by_index = _read_imported_text_values(template, imported)
+    text_values_by_index = _read_imported_text_values(template, imported, template_data)
 
     language_count = len(template.languages)
     text_count = len(template.texts)
@@ -518,7 +524,10 @@ def build_ace_text_binary(template: ACETextContainer, imported: ACETextJsonImpor
         text_values = text_values_by_index[text.text_index]
         offsets: list[int] = []
         for language_name in language_names:
-            offsets.append(intern_utf16(text_values.get(language_name, [])))
+            offset = 0
+            if (text.text_index, language_name) not in absent_values:
+                offset = intern_utf16(text_values.get(language_name, []))
+            offsets.append(offset)
         text_value_offsets.append(offsets)
 
     output = bytearray()
@@ -563,8 +572,11 @@ def build_ace_text_binary(template: ACETextContainer, imported: ACETextJsonImpor
     return bytes(output)
 
 
-def _read_template_text_values(template: ACETextContainer) -> dict[int, dict[str, list[int]]]:
-    data = Path(template.source_file).read_bytes()
+def _read_template_text_values(
+    template: ACETextContainer, data: bytes | None = None,
+) -> dict[int, dict[str, list[int]]]:
+    if data is None:
+        data = Path(template.source_file).read_bytes()
     values_by_index: dict[int, dict[str, list[int]]] = {}
     language_names = [language.name for language in template.languages]
     for text in template.texts:
@@ -577,7 +589,7 @@ def _read_template_text_values(template: ACETextContainer) -> dict[int, dict[str
 
 
 def _read_imported_text_values(
-    template: ACETextContainer, imported: ACETextJsonImport,
+    template: ACETextContainer, imported: ACETextJsonImport, template_data: bytes | None = None,
 ) -> dict[int, dict[str, list[int]]]:
     text_indices_by_hash = {entry.hash_value: entry.text_index for entry in template.entries}
     unknown_hashes = sorted(set(imported.values_by_hash) - set(text_indices_by_hash))
@@ -587,7 +599,7 @@ def _read_imported_text_values(
             preview += f", ... ({len(unknown_hashes)} total)"
         raise ValueError(f"ACEText JSON contains hashes not present in the template: {preview}")
 
-    text_values_by_index = _read_template_text_values(template)
+    text_values_by_index = _read_template_text_values(template, template_data)
     language_names = {language.name for language in template.languages}
     overrides = chain(
         ((text_indices_by_hash[hash_value], values) for hash_value, values in imported.values_by_hash.items()),
