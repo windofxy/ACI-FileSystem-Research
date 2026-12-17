@@ -1,0 +1,287 @@
+--- a/src/ldump.c
++++ b/src/ldump.c
+@@ -47,6 +47,12 @@
+  DumpVar(x,D);
+ }
+ 
++static void DumpSize(size_t x, DumpState* D)
++{
++ int value=(int)x;
++ DumpInt(value,D);
++}
++
+ static void DumpNumber(lua_Number x, DumpState* D)
+ {
+  DumpVar(x,D);
+@@ -63,12 +69,12 @@
+  if (s==NULL || getstr(s)==NULL)
+  {
+   size_t size=0;
+-  DumpVar(size,D);
++  DumpSize(size,D);
+  }
+  else
+  {
+   size_t size=s->tsv.len+1;		/* include trailing '\0' */
+-  DumpVar(size,D);
++  DumpSize(size,D);
+   DumpBlock(getstr(s),size,D);
+  }
+ }
+--- a/src/llex.c
++++ b/src/llex.c
+@@ -39,7 +39,7 @@
+     "end", "false", "for", "function", "if",
+     "in", "local", "nil", "not", "or", "repeat",
+     "return", "then", "true", "until", "while",
+-    "..", "...", "==", ">=", "<=", "~=",
++    "..", "...", "==", ">=", "<=", "~=", "::",
+     "<number>", "<name>", "<string>", "<eof>",
+     NULL
+ };
+@@ -368,6 +368,12 @@
+         else if (sep == -1) return '[';
+         else luaX_lexerror(ls, "invalid long string delimiter", TK_STRING);
+       }
++      case ':': {
++        next(ls);
++        if (ls->current != ':') return ':';
++        next(ls);
++        return TK_DBCOLON;
++      }
+       case '=': {
+         next(ls);
+         if (ls->current != '=') return '=';
+--- a/src/llex.h
++++ b/src/llex.h
+@@ -28,7 +28,7 @@
+   TK_IF, TK_IN, TK_LOCAL, TK_NIL, TK_NOT, TK_OR, TK_REPEAT,
+   TK_RETURN, TK_THEN, TK_TRUE, TK_UNTIL, TK_WHILE,
+   /* other terminal symbols */
+-  TK_CONCAT, TK_DOTS, TK_EQ, TK_GE, TK_LE, TK_NE, TK_NUMBER,
++  TK_CONCAT, TK_DOTS, TK_EQ, TK_GE, TK_LE, TK_NE, TK_DBCOLON, TK_NUMBER,
+   TK_NAME, TK_STRING, TK_EOS
+ };
+ 
+--- a/src/lparser.c
++++ b/src/lparser.c
+@@ -37,8 +37,20 @@
+ /*
+ ** nodes for block list (list of active blocks)
+ */
++typedef struct JumpLabel {
++  struct JumpLabel *next;
++  TString *name;
++  int pc;
++  int line;
++  int nactvar;  /* locals visible in the scope being resolved */
++  int source_locals;  /* locals to close if the goto leaves their scope */
++} JumpLabel;
++
++
+ typedef struct BlockCnt {
+   struct BlockCnt *previous;  /* chain */
++  JumpLabel *labels;
++  JumpLabel *gotos;
+   int breaklist;  /* list of jumps out of this loop */
+   lu_byte nactvar;  /* # active locals outside the breakable structure */
+   lu_byte upval;  /* true if some variable in the block is an upvalue */
+@@ -283,6 +295,7 @@
+ 
+ 
+ static void enterblock (FuncState *fs, BlockCnt *bl, lu_byte isbreakable) {
++  bl->labels = bl->gotos = NULL;
+   bl->breaklist = NO_JUMP;
+   bl->isbreakable = isbreakable;
+   bl->nactvar = fs->nactvar;
+@@ -293,8 +306,48 @@
+ }
+ 
+ 
++/*
++** Resolve labels after parsing the whole block. Only unresolved jumps may
++** move outward, so a goto cannot target a label inside a sibling block.
++*/
++static void resolvegotos (FuncState *fs, JumpLabel *gotos, JumpLabel *labels,
++                          BlockCnt *block) {
++  while (gotos) {
++    JumpLabel *jump = gotos;
++    JumpLabel *label = labels;
++    gotos = jump->next;
++    while (label && label->name != jump->name)
++      label = label->next;
++    if (label) {
++      int offset = label->pc - jump->pc - 1;
++      if (label->nactvar > jump->nactvar)
++        luaX_syntaxerror(fs->ls, luaO_pushfstring(fs->L,
++            "goto %s at line %d enters the scope of a local",
++            getstr(jump->name), jump->line));
++      if (offset < -MAXARG_sBx || offset > MAXARG_sBx)
++        luaX_syntaxerror(fs->ls, "goto jump too long");
++      if (label->nactvar < jump->source_locals)
++        fs->f->code[jump->pc - 1] = CREATE_ABC(OP_CLOSE, label->nactvar, 0, 0);
++      SETARG_sBx(fs->f->code[jump->pc], offset);
++    }
++    else if (block) {
++      JumpLabel **outer = block->previous ? &block->previous->gotos : &fs->gotos;
++      if (jump->nactvar > block->nactvar)
++        jump->nactvar = block->nactvar;
++      jump->next = *outer;
++      *outer = jump;
++    }
++    else {
++      luaX_syntaxerror(fs->ls, luaO_pushfstring(fs->L,
++          "no visible label %s for goto at line %d", getstr(jump->name), jump->line));
++    }
++  }
++}
++
++
+ static void leaveblock (FuncState *fs) {
+   BlockCnt *bl = fs->bl;
++  resolvegotos(fs, bl->gotos, bl->labels, bl);
+   fs->bl = bl->previous;
+   removevars(fs->ls, bl->nactvar);
+   if (bl->upval)
+@@ -342,6 +395,7 @@
+   fs->nlocvars = 0;
+   fs->nactvar = 0;
+   fs->bl = NULL;
++  fs->labels = fs->gotos = NULL;
+   f->source = ls->source;
+   f->maxstacksize = 2;  /* registers 0/1 are always valid */
+   fs->h = luaH_new(L, 0, 0);
+@@ -357,6 +411,7 @@
+   lua_State *L = ls->L;
+   FuncState *fs = ls->fs;
+   Proto *f = fs->f;
++  resolvegotos(fs, fs->gotos, fs->labels, NULL);
+   removevars(ls, 0);
+   luaK_ret(fs, 0, 0);  /* final return */
+   luaM_reallocvector(L, f->code, f->sizecode, fs->pc, Instruction);
+@@ -1268,6 +1323,65 @@
+ }
+ 
+ 
++static JumpLabel *newjump (FuncState *fs, JumpLabel **list, TString *name,
++                            int pc, int line) {
++  lua_State *L = fs->L;
++  JumpLabel *entry = lua_newuserdata(L, sizeof(JumpLabel));
++  /* Anchor the parser record until the enclosing function is closed. */
++  setbvalue(luaH_set(L, fs->h, L->top - 1), 1);
++  lua_pop(L, 1);
++  entry->next = *list;
++  entry->name = name;
++  entry->pc = pc;
++  entry->line = line;
++  entry->nactvar = entry->source_locals = fs->nactvar;
++  *list = entry;
++  return entry;
++}
++
++
++static void gotostat (LexState *ls, int line) {
++  FuncState *fs = ls->fs;
++  JumpLabel **list = fs->bl ? &fs->bl->gotos : &fs->gotos;
++  TString *name;
++  int pc;
++  luaX_next(ls);  /* consume contextual 'goto' */
++  name = str_checkname(ls);
++  /* Reserve a slot for CLOSE when the destination leaves local scope. */
++  luaK_codeABC(fs, OP_MOVE, 0, 0, 0);
++  pc = luaK_codeAsBx(fs, OP_JMP, 0, NO_JUMP);
++  newjump(fs, list, name, pc, line);
++}
++
++
++static void labelstat (LexState *ls) {
++  FuncState *fs = ls->fs;
++  JumpLabel **list = fs->bl ? &fs->bl->labels : &fs->labels;
++  JumpLabel *previous = *list;
++  do {
++    int line = ls->linenumber;
++    TString *name;
++    JumpLabel *label;
++    checknext(ls, TK_DBCOLON);
++    name = str_checkname(ls);
++    checknext(ls, TK_DBCOLON);
++    for (label = *list; label; label = label->next) {
++      if (label->name == name)
++        luaX_syntaxerror(ls, luaO_pushfstring(fs->L, "duplicate label %s", getstr(name)));
++    }
++    newjump(fs, list, name, luaK_getlabel(fs), line);
++    while (testnext(ls, ';')) {}
++  } while (ls->t.token == TK_DBCOLON);
++
++  /* Locals are out of scope at a trailing label, except before 'until'. */
++  if (block_follow(ls->t.token) && ls->t.token != TK_UNTIL) {
++    JumpLabel *label;
++    for (label = *list; label != previous; label = label->next)
++      label->nactvar = fs->bl ? fs->bl->nactvar : 0;
++  }
++}
++
++
+ static int statement (LexState *ls) {
+   int line = ls->linenumber;  /* may be needed for error messages */
+   switch (ls->t.token) {
+@@ -1314,6 +1428,18 @@
+       breakstat(ls);
+       return 1;  /* must be last statement */
+     }
++    case TK_DBCOLON:
++      labelstat(ls);
++      return 0;
++    case TK_NAME:
++      if (strcmp(getstr(ls->t.seminfo.ts), "goto") == 0) {
++        luaX_lookahead(ls);
++        if (ls->lookahead.token == TK_NAME) {
++          gotostat(ls, line);
++          return 0;
++        }
++      }
++      /* fall through to a normal expression statement */
+     default: {
+       exprstat(ls);
+       return 0;  /* to avoid warnings */
+--- a/src/lparser.h
++++ b/src/lparser.h
+@@ -51,6 +51,7 @@
+ } upvaldesc;
+ 
+ 
++struct JumpLabel;
+ struct BlockCnt;  /* defined in lparser.c */
+ 
+ 
+@@ -62,6 +63,8 @@
+   struct LexState *ls;  /* lexical state */
+   struct lua_State *L;  /* copy of the Lua state */
+   struct BlockCnt *bl;  /* chain of current blocks */
++  struct JumpLabel *labels;  /* outermost scope */
++  struct JumpLabel *gotos;
+   int pc;  /* next position to code (equivalent to `ncode') */
+   int lasttarget;   /* `pc' of last `jump target' */
+   int jpc;  /* list of pending jumps to `pc' */
+--- a/src/lundump.c
++++ b/src/lundump.c
+@@ -75,8 +75,8 @@
+ 
+ static TString* LoadString(LoadState* S)
+ {
+- size_t size;
+- LoadVar(S,size);
++ int size;
++ size=LoadInt(S);
+  if (size==0)
+   return NULL;
+  else
+@@ -220,7 +220,7 @@
+  *h++=(char)LUAC_FORMAT;
+  *h++=(char)*(char*)&x;				/* endianness */
+  *h++=(char)sizeof(int);
+- *h++=(char)sizeof(size_t);
++ *h++=4;
+  *h++=(char)sizeof(Instruction);
+  *h++=(char)sizeof(lua_Number);
+  *h++=(char)(((lua_Number)0.5)==0);		/* is lua_Number integral? */

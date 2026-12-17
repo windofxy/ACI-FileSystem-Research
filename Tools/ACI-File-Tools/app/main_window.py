@@ -9,6 +9,7 @@ from app.explorer import ExplorerPage
 from app.font_create import UIFontCreatePage
 from app.font_view import UIFontViewPage
 from app.game_event_page import GameEventPage
+from app.lua_editor import LuaEditorPage
 from app.mission_page import MissionPage
 from app.packer import PackerPage
 from app.text_pages import ACETablePage, ACETextPage
@@ -32,6 +33,7 @@ TOOLS = {
     'ACETable View': ('table_rows', 'Inspect LVST rows and columns and export JSON.'),
     'ACETable Edit': ('edit_note', 'Edit LVST cells, validate their encoding and export a rebuilt table.'),
     'Game Events': ('event_available', 'Inspect effective PAC/TSS event configuration and edit activity windows.'),
+    'Lua Editor': ('code', 'Edit Lua source and decompile or compile ACI Lua 5.1 bytecode.'),
 }
 
 
@@ -92,6 +94,8 @@ def index() -> None:
                     table_editor = ACETablePage(tasks, edit=True)
                 elif name == 'Game Events':
                     GameEventPage(tasks, open_table_viewer)
+                elif name == 'Lua Editor':
+                    LuaEditorPage(tasks)
             views[name] = view
         views[name].set_visibility(True)
         nav_buttons[name].classes(add='active').props('aria-current=page')
@@ -109,6 +113,7 @@ def index() -> None:
             ('Game Configuration', ('Mission', 'Game Events')),
             ('Fonts', ('UIFont View', 'UIFont Create')),
             ('Text', ('ACEText View', 'ACEText Translate', 'ACEText Merge', 'ACETable View', 'ACETable Edit')),
+            ('Scripts', ('Lua Editor',)),
         ):
             with ui.column().classes('nav-group w-full gap-1'):
                 ui.label(group).classes('nav-title')

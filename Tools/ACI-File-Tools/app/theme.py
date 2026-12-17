@@ -69,6 +69,8 @@ APP_STYLE = """
     display: grid; gap: 4px; width: 100%; padding: 9px 0;
     border-top: 1px solid var(--line); overflow-wrap: anywhere;
 }
+.lua-editor .cm-editor { height: min(72vh, 900px); min-height: 420px; }
+.lua-editor .cm-scroller { font-family: "IBM Plex Mono", Consolas, monospace; }
 .font-atlas {
     min-height: 180px; height: min(48vh, 480px); border: 1px solid var(--line);
     background-color: #0c1317;
