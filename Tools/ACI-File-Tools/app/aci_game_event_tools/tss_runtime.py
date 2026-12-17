@@ -49,6 +49,11 @@ TSS_PROFILE_LABELS = {
 }
 
 
+def tss_load_slots(profile: str, *, preload_slot_15: bool = False) -> tuple[int, ...]:
+    slots = TSS_PROFILES[profile]
+    return (15, *(slot for slot in slots if slot != 15)) if preload_slot_15 else slots
+
+
 def suggest_tss_profile(available: set[int]) -> str:
     matches = {
         name: len(available.intersection(REGIONAL_TSS_PROFILES[name][1:]))

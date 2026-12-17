@@ -9,6 +9,7 @@ from app.explorer import ExplorerPage
 from app.font_create import UIFontCreatePage
 from app.font_view import UIFontViewPage
 from app.game_event_page import GameEventPage
+from app.mission_page import MissionPage
 from app.packer import PackerPage
 from app.text_pages import ACETablePage, ACETextPage
 from app.theme import APP_STYLE
@@ -19,6 +20,7 @@ from app.ui_common import Tasks
 TOOLS = {
     'PAC/TSS Explorer': ('inventory_2', 'Browse the effective FHM roots from PAC and TSS folders.'),
     'FHM Explorer': ('account_tree', 'Inspect and export items from standalone FHM files.'),
+    'Mission': ('flight', 'Inspect and edit missions or add regular co-op entries for Special Raid Missions.'),
     'PAC/TSS Packer': ('archive', 'Preview exported FHM roots and pack them as PAC or TSS.'),
     'FHM Packer': ('create_new_folder', 'Build a standalone FHM from a local folder tree.'),
     'PAC Diff': ('difference', 'Compare original and rebuilt PAC roots by HashID.'),
@@ -29,7 +31,7 @@ TOOLS = {
     'ACEText Merge': ('merge', 'Merge translated ACT entries into a shared ACT and optionally restore the originals.'),
     'ACETable View': ('table_rows', 'Inspect LVST rows and columns and export JSON.'),
     'ACETable Edit': ('edit_note', 'Edit LVST cells, validate their encoding and export a rebuilt table.'),
-    'Game Events': ('event_available', 'Compare TSS event configuration and edit activity windows.'),
+    'Game Events': ('event_available', 'Inspect effective PAC/TSS event configuration and edit activity windows.'),
 }
 
 
@@ -43,15 +45,15 @@ def index() -> None:
     table_editor = None
     table_viewer = None
 
-    async def open_table_editor(path: Path, *, packed_time: bool = False) -> None:
+    async def open_table_editor(path: Path, *, packed_time: bool = False, source_data: bytes | None = None) -> None:
         switch('ACETable Edit')
         assert table_editor is not None
-        await table_editor.open_file(path, packed_time=packed_time)
+        await table_editor.open_file(path, packed_time=packed_time, source_data=source_data)
 
-    async def open_table_viewer(path: Path) -> None:
+    async def open_table_viewer(path: Path, *, source_data: bytes | None = None) -> None:
         switch('ACETable View')
         assert table_viewer is not None
-        await table_viewer.open_file(path, packed_time=True)
+        await table_viewer.open_file(path, packed_time=True, source_data=source_data)
 
     def switch(name: str) -> None:
         nonlocal selected, table_editor, table_viewer
@@ -68,6 +70,8 @@ def index() -> None:
             with body, ui.column().classes('w-full gap-4') as view:
                 if name.endswith('Explorer'):
                     ExplorerPage(tasks, standalone=name == 'FHM Explorer')
+                elif name == 'Mission':
+                    MissionPage(tasks)
                 elif name.endswith('Packer'):
                     PackerPage(tasks, standalone=name == 'FHM Packer')
                 elif name == 'PAC Diff':
@@ -102,7 +106,7 @@ def index() -> None:
             ('Explore', ('PAC/TSS Explorer', 'FHM Explorer')),
             ('Pack', ('PAC/TSS Packer', 'FHM Packer')),
             ('Compare', ('PAC Diff',)),
-            ('Events', ('Game Events',)),
+            ('Game Configuration', ('Mission', 'Game Events')),
             ('Fonts', ('UIFont View', 'UIFont Create')),
             ('Text', ('ACEText View', 'ACEText Translate', 'ACEText Merge', 'ACETable View', 'ACETable Edit')),
         ):

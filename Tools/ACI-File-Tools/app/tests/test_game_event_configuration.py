@@ -6,13 +6,16 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from app.aci_game_event_tools.archive_events import ANNOUNCEMENT_ROOT, INFO_ROOT, load_archive_events
 from app.aci_game_event_tools.event_edits import export_events, row_key
 from app.aci_game_event_tools.event_parser import load_events
 from app.aci_game_event_tools.event_time import parse_window
 from app.aci_game_event_tools.tss_runtime import TSS_PROFILE_LABELS, suggest_tss_profile
 from app.aci_text_tools.ace_table_builder import export_edited_ace_table
 from app.aci_text_tools.ace_table_parser import LVSTColumnType, parse_ace_table
-from app.aci_text_tools.ace_text_parser import ACETextEntry
+from app.aci_text_tools.ace_text_builder import ACETextJsonImport, build_ace_text_binary
+from app.aci_text_tools.ace_text_parser import ACETextContainer, ACETextEntry, ACETextHeader, ACETextLanguage, ACETextTextRef
+from app.tests.test_archive_precedence import write_archive
 
 
 def lvst(columns):
@@ -33,6 +36,30 @@ def root_metadata(folder, hash_id, date, *, deleted=False):
     folder.mkdir(parents=True, exist_ok=True)
     sidecar = folder / f'0x{hash_id:08x}.metadata.json'
     sidecar.write_text(json.dumps({'FHMHeader': {'HashID': hash_id, 'DateRaw': date, 'IsDeleted': deleted}}), encoding='utf-8')
+
+
+def fhm_files(*payloads):
+    count = len(payloads)
+    directory = pack('>i', count)
+    headers = b''
+    offset = 4 + 24 * count
+    for index, data in enumerate(payloads):
+        directory += pack('>Ii', 0, 4 + 8 * count + 16 * index)
+        headers += pack('>HHiii', 0, 0, 4, offset, len(data))
+        offset += len(data)
+    return directory + headers + b''.join(payloads)
+
+
+def act_bytes(*rows):
+    header = ACETextHeader(b'ACT\0', 1, 1, True, 2, len(rows), len(rows), 0, 0, 0)
+    languages = [ACETextLanguage('JP', 0), ACETextLanguage('US', 1)]
+    entries, texts, values = [], [], {}
+    for index, (hash_id, key, text) in enumerate(rows):
+        entries.append(ACETextEntry(hash_id, key, 0, index, '', 0, [], {}, {}))
+        texts.append(ACETextTextRef(index, '', 0, [0, 0]))
+        values[index] = {language.name: list(map(ord, text)) for language in languages}
+    template = ACETextContainer('test.act', header, languages, texts, [], entries)
+    return build_ace_text_binary(template, ACETextJsonImport('test.act', {}, values), template_data=b'')
 
 
 class GameEventConfigurationTest(unittest.TestCase):
@@ -200,3 +227,83 @@ class GameEventConfigurationTest(unittest.TestCase):
         self.assertEqual(packed.rows[0].values[field], '08:00:00')
         exported = export_edited_ace_table(packed, {(0, field): '08:12:01'}, 'auto', self.base / 'edited.lvst')
         self.assertEqual(parse_ace_table(exported, packed_time=True).rows[0].values[field], '08:12:01')
+
+    def test_binary_archives_apply_region_and_slot_15_to_tables_and_text(self):
+        pac, tss = self.base / 'pac', self.base / 'tss'
+        date = 2020010101
+        common = 0xFCC2AC23
+        list_hash = 0x489B0CAB
+        notice_hash = 0xD8221BCF
+
+        def schedules(event_id):
+            return lvst([
+                (0x59FEC50B, LVSTColumnType.INT, [event_id]),
+                (0xC9593D6F, LVSTColumnType.DATE, [20200101]),
+                (0xDF8C1FB7, LVSTColumnType.TIME, [80000]),
+                (0x8CA04356, LVSTColumnType.DATE, [20200102]),
+                (0x38A4B1DD, LVSTColumnType.TIME, [170000]),
+                (0x67D3BFDF, LVSTColumnType.HASH, [notice_hash]),
+            ])
+
+        rule = lvst([
+            (0x5CBA6059, LVSTColumnType.INT, [1001]),
+            (0xC6B3F27B, LVSTColumnType.INT, [101]),
+            (0x469A8F16, LVSTColumnType.HASH, [1]),
+            (0x94D96AA2, LVSTColumnType.HASH, [2]),
+            (0xD89CE092, LVSTColumnType.HASH, [list_hash]),
+        ])
+        write_archive(
+            pac / 'DATA94.PAC', [(common, date, False), (INFO_ROOT, date, False)],
+            payloads={
+                common: fhm_files(act_bytes(
+                    (list_hash, 'MissionId_RankEvent1500', '["micw29"]'),
+                    (3, 'Mission_RankEvent1500', 'Original mission list'),
+                )),
+                INFO_ROOT: fhm_files(schedules(900)),
+            },
+        )
+        write_archive(
+            tss / 'NPWR04428_00-1.tss', [(INFO_ROOT, date, False), (ANNOUNCEMENT_ROOT, date, False)],
+            payloads={
+                INFO_ROOT: fhm_files(schedules(1001), rule),
+                ANNOUNCEMENT_ROOT: fhm_files(act_bytes(
+                    (notice_hash, 'InfoMsg_EventTitle_1000', 'Event title'),
+                    (4, 'InfoMsg_EventDesc_1000', 'Announcement body'),
+                )),
+            },
+        )
+        write_archive(
+            tss / 'NPWR04428_00-5.tss', [(INFO_ROOT, date, False)],
+            payloads={INFO_ROOT: fhm_files(schedules(1005))},
+        )
+        write_archive(
+            tss / 'NPWR04428_00-15.tss', [(INFO_ROOT, date, False), (common, date + 1, False)],
+            payloads={
+                INFO_ROOT: fhm_files(schedules(1015)),
+                common: fhm_files(act_bytes(
+                    (list_hash, 'MissionId_RankEvent1500', '[]'),
+                    (3, 'Mission_RankEvent1500', 'Localized mission list'),
+                )),
+            },
+        )
+
+        self.assertEqual(load_archive_events(pac, None, 'region_3').rows['Schedules'][0].record_id, 900)
+        self.assertEqual(load_archive_events(pac, tss, 'region_0').rows['Schedules'][0].record_id, 1005)
+        original = load_archive_events(pac, tss, 'region_3')
+        self.assertEqual(dict(original.rows['Ranking rules'][0].texts)['Mission'].jp, '["micw29"]')
+        patched = load_archive_events(pac, tss, 'region_3', preload_slot_15=True)
+        self.assertEqual(patched.slots, (15, 0, 1, 2))
+        schedule, = patched.rows['Schedules']
+        self.assertEqual(schedule.record_id, 1001)
+        self.assertEqual(dict(schedule.texts)['Announcement body'].jp, 'Announcement body')
+        ranking, = patched.links(schedule, 'Ranking rules')
+        self.assertEqual(dict(ranking.texts)['Mission'].jp, '[]')
+        self.assertIn('NPWR04428_00-15.tss', dict(ranking.texts)['Mission'].origin)
+        self.assertEqual(dict(ranking.texts)['Mission description'].us, 'Localized mission list')
+
+        destination = self.base / 'export'
+        edited = parse_window(('2020-01-01', '09:12:03', '2020-01-02', '17:00:00'), schedule.window)
+        exported, = export_events(patched, {row_key(schedule): edited}, destination, set(), lambda *_: None)
+        self.assertEqual(exported.relative_to(destination), Path('NPWR04428_00-1/0x3f20632f/0.lvst'))
+        self.assertEqual(parse_ace_table(exported, packed_time=True).rows[0].values[0xDF8C1FB7], '09:12:03')
+        self.assertEqual(patched.read_source(schedule.source), schedules(1001))

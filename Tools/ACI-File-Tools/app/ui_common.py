@@ -8,6 +8,8 @@ from typing import Callable, TypeVar
 
 from nicegui import app, run, ui
 
+from app.aci_game_event_tools.tss_runtime import TSS_PROFILE_LABELS
+
 
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 INPUT_DIR = PROJECT_DIR / 'input'
@@ -234,6 +236,30 @@ def path_field(label: str, *, mode: str, suffix: str = '', start: Path = INPUT_D
 
         ui.button(icon='folder_open', on_click=browse).props(f'flat round aria-label="Browse {label.lower()}"').tooltip(f'Browse {label.lower()}')
     return field
+
+
+class ArchiveInputs:
+    def __init__(self, load: Callable) -> None:
+        with ui.element('div').classes('form-grid'):
+            self.pac = path_field('PAC folder', mode='folder')
+            self.tss = path_field('TSS folder', mode='folder')
+        self.pac.on('keydown.enter', load)
+        self.tss.on('keydown.enter', load)
+        with ui.row().classes('w-full items-center gap-2') as tss_controls:
+            self.profile = ui.select(
+                {key: label for key, label in TSS_PROFILE_LABELS.items() if key != 'regions_1_3_4'},
+                label='Console region and TSS load path', value='region_0',
+            ).props('outlined dense').classes('min-w-64')
+            self.preload = ui.checkbox('Preload TSS slot 15').tooltip('Match the RPCS3 startup preload patch')
+        tss_controls.set_visibility(False)
+        self.tss.on_value_change(lambda event: tss_controls.set_visibility(bool((event.value or '').strip())))
+
+    def values(self) -> tuple[Path | None, Path | None, str, bool]:
+        pac = local_path(self.pac.value) if (self.pac.value or '').strip() else None
+        tss = local_path(self.tss.value) if (self.tss.value or '').strip() else None
+        if pac is None and tss is None:
+            raise ValueError('Choose a PAC folder, a TSS folder, or both.')
+        return pac, tss, self.profile.value, bool(tss and self.preload.value)
 
 
 def columns(*fields: tuple[str, str]) -> list[dict]:

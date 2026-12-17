@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
 
-from app.aci_game_event_tools.tss_runtime import TSS_PROFILES, runtime_package_slot
+from app.aci_game_event_tools.tss_runtime import runtime_package_slot, tss_load_slots
 from app.fhm_precedence import TSS_PRIORITY
 from app.pac_parser import (
     DPLCompressionHeader,
@@ -78,7 +78,7 @@ class ArchiveWorkspace:
         self.standalone: ContainerView | None = None
         self.package_roots: list[list[PACDirectoryEntry]] = []
         self.slot_packages: dict[int, int] = {}
-        self._effective_roots: dict[str, list[Entry]] = {}
+        self._effective_roots: dict[tuple[int, ...], list[Entry]] = {}
 
         if fhm_file is not None:
             blob = fhm_file.read_bytes()
@@ -113,9 +113,10 @@ class ArchiveWorkspace:
             if not self.packages:
                 raise ValueError(f'No matching numbered NPWR04428_00 TSS files found in {tss_folder}.')
 
-    def effective_roots(self, profile: str = 'full_scan') -> list[Entry]:
-        if profile not in self._effective_roots:
-            tss_sources = (self.package_roots[self.slot_packages[slot]] for slot in TSS_PROFILES[profile] if slot in self.slot_packages)
+    def effective_roots(self, profile: str = 'full_scan', *, preload_slot_15: bool = False) -> list[Entry]:
+        slots = tss_load_slots(profile, preload_slot_15=preload_slot_15)
+        if slots not in self._effective_roots:
+            tss_sources = (self.package_roots[self.slot_packages[slot]] for slot in slots if slot in self.slot_packages)
             winners = resolve_fhm_roots(chain(self.roots, *tss_sources))
             pac_indexes = {entry.header.hash_id: index for index, entry in enumerate(self.roots)}
             entries = []
@@ -123,8 +124,8 @@ class ArchiveWorkspace:
                 hash_id = root.header.hash_id
                 index = root.header.index if root.package_index is not None else pac_indexes[hash_id]
                 entries.append(Entry('root', hash_label(hash_id), Location(root.package_index, index)))
-            self._effective_roots[profile] = entries
-        return self._effective_roots[profile]
+            self._effective_roots[slots] = entries
+        return self._effective_roots[slots]
 
     def root(self, location: Location) -> PACDirectoryEntry:
         assert location.root_index is not None

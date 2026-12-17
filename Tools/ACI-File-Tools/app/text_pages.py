@@ -6,7 +6,10 @@ from pathlib import Path
 from nicegui import ui
 
 from app.aci_text_tools.ace_table_builder import export_edited_ace_table, summarize_ace_table_builder_support, validate_ace_table_edits
-from app.aci_text_tools.ace_table_parser import ace_table_display_mode_labels, export_ace_table_json, format_ace_table_cell_display, parse_ace_table
+from app.aci_text_tools.ace_table_parser import (
+    ace_table_display_mode_labels, export_ace_table_json, format_ace_table_cell_display, parse_ace_table,
+    parse_ace_table_bytes,
+)
 from app.aci_text_tools.ace_text_builder import (
     build_ace_text_from_json, build_ace_text_from_paratranz_json,
     build_applied_paratranz_translation_charset_code_units, build_default_paratranz_translation_charset_path,
@@ -242,6 +245,7 @@ class ACETablePage:
         self.tasks = tasks
         self.edit = edit
         self.container = None
+        self.source_data: bytes | None = None
         self.edits: dict[tuple[int, int], str] = {}
         self.selected = None
         self.display_mode = 'auto'
@@ -261,7 +265,11 @@ class ACETablePage:
 
                     async def edit_file() -> None:
                         if self.container is not None:
-                            await open_editor(Path(self.container.source_file), packed_time=self.container.packed_time)
+                            await open_editor(
+                                Path(self.container.source_file),
+                                packed_time=self.container.packed_time,
+                                source_data=self.source_data,
+                            )
 
                     ui.button('Open in editor', on_click=edit_file).props('outline')
                 self.mode = ui.select(
@@ -280,18 +288,27 @@ class ACETablePage:
     async def load(self) -> None:
         try:
             path = local_path(self.path.value)
-            packed_time = bool(self.container and self.container.packed_time and Path(self.container.source_file) == path)
-            await self.open_file(path, packed_time=packed_time)
+            current = self.container if self.container and Path(self.container.source_file) == path else None
+            await self.open_file(
+                path, packed_time=bool(current and current.packed_time),
+                source_data=self.source_data if current is not None else None,
+            )
         except ValueError as error:
             show_error('Open ACETable', str(error))
 
-    async def open_file(self, path: Path, *, packed_time: bool = False) -> None:
+    async def open_file(self, path: Path, *, packed_time: bool = False, source_data: bytes | None = None) -> None:
         if self.edits and not await confirm('Load another table?', 'The current table has unsaved edits.', 'Load table'):
             return
-        container = await self.tasks.run('Opening ACETable', lambda _: parse_ace_table(path, packed_time=packed_time))
+        def read_table(_):
+            if source_data is not None:
+                return parse_ace_table_bytes(source_data, path, packed_time=packed_time)
+            return parse_ace_table(path, packed_time=packed_time)
+
+        container = await self.tasks.run('Opening ACETable', read_table)
         if container is not None:
             self.path.set_value(str(path))
             self.container = container
+            self.source_data = source_data
             self.edits.clear()
             self.selected = None
             self.query.set_value('')
@@ -496,8 +513,9 @@ class ACETablePage:
         if path is None:
             return
         edits, mode = self.edits.copy(), self.display_mode
+        source_data = self.source_data
         result = await self.tasks.run('Exporting edited LVST', lambda _: write_file(
-            path, lambda staged: export_edited_ace_table(container, edits, mode, staged),
+            path, lambda staged: export_edited_ace_table(container, edits, mode, staged, source_data=source_data),
         ))
         if result is not None:
             self.status.set_text(f'Exported {path}')

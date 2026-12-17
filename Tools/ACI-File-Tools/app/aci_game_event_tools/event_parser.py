@@ -137,9 +137,13 @@ class TextIndex:
 
 
 class EventText:
-    def __init__(self, external: TextIndex, siblings: list[TextIndex], act_json: Path | None, paratranz: Path | None) -> None:
+    def __init__(
+        self, external: TextIndex, siblings: list[TextIndex], act_json: Path | None, paratranz: Path | None,
+        *, archive_indexes: Iterable[tuple[TextIndex, str]] = (),
+    ) -> None:
         self.external = external
         self.siblings = siblings
+        self.archive_indexes = tuple(archive_indexes)
         self.aliases: dict[int, list[str]] = defaultdict(list)
         self.translations: dict[str, str] = {}
         if act_json is not None:
@@ -165,25 +169,25 @@ class EventText:
 
     def resolve(self, local: TextIndex, value=None, *, label: str = '', include_siblings: bool = True) -> TextReference:
         hash_id = hash_int(value)
+        indexes = ((local, 'Package ACT'), (self.external, 'External ACT'), *self.archive_indexes)
         if label:
-            entries = local.labels.get(label) or self.external.labels.get(label) or []
+            entries = next((index.labels[label] for index, _ in indexes if label in index.labels), ())
             if not entries and include_siblings:
                 candidates = {entry.hash_value for index in self.siblings for entry in index.labels.get(label, ())}
                 if len(candidates) == 1:
                     hash_id = next(iter(candidates))
             if entries:
                 hash_id = entries[0].hash_value
-        local_entries = local.hashes.get(hash_id, [])
-        external_entries = self.external.hashes.get(hash_id, [])
-        candidates = local_entries or external_entries
+        sources = [(index.hashes[hash_id], origin) for index, origin in indexes if hash_id in index.hashes]
         if not label:
+            candidates = sources[0][0] if sources else ()
             labels = {entry.hash_label for entry in candidates if entry.hash_label}
             label = next(iter(labels)) if len(labels) == 1 else KNOWN_LABELS.get(hash_id, '')
 
         language_values = {}
         origins = set()
         for language in ('US', 'JP'):
-            for group, source in ((local_entries, 'Package ACT'), (external_entries, 'External ACT')):
+            for group, source in sources:
                 texts = {_plaintext(entry, language) for entry in group if not label or entry.hash_label == label} - {''}
                 if len(texts) == 1:
                     language_values[language] = next(iter(texts))
@@ -277,6 +281,16 @@ class EventDataset:
     texts: EventText
     runtime_views: dict[str, RuntimeEvents] = field(default_factory=dict)
 
+    @property
+    def input_folders(self) -> tuple[Path, ...]:
+        return (self.root,)
+
+    def export_relative(self, source: Path) -> Path:
+        return source.relative_to(self.root)
+
+    def read_source(self, source: Path) -> bytes:
+        return source.read_bytes()
+
     def links(self, row: EventRow, kind: str, target: int | None = None) -> list[EventRow]:
         return self.related.get((row.package, kind, row.record_id if target is None else target), [])
 
@@ -337,15 +351,29 @@ def _read_window(schema: EventSchema, row: ACETableRow) -> EventWindow | None:
 def _event_references(
     schema: EventSchema, row_id: int, values: Iterable[object], local: TextIndex, texts: EventText, *, include_siblings: bool = True,
 ) -> tuple[TextReference, tuple[tuple[str, TextReference], ...]]:
-    references = tuple(
-        (name, texts.resolve(local, value, include_siblings=include_siblings)) for (name, _), value in zip(schema.text, values)
-    )
+    def resolve(value=None, *, label: str = '') -> TextReference:
+        return texts.resolve(local, value, label=label, include_siblings=include_siblings)
+
+    references = tuple((name, resolve(value)) for (name, _), value in zip(schema.text, values))
     if schema.kind == 'Schedules':
-        short = texts.resolve(local, label=f'ShortName_RankEvent{row_id}', include_siblings=include_siblings)
-        long = texts.resolve(local, label=f'LongName_RankEvent{row_id}', include_siblings=include_siblings)
+        short = resolve(label=f'ShortName_RankEvent{row_id}')
+        long = resolve(label=f'LongName_RankEvent{row_id}')
         title = next((ref for ref in (short, long) if ref.us or ref.jp or ref.translated),
                      short if short.hash_id is not None else long if long.hash_id is not None else TextReference(None))
-        return title, references + (('Short name', short), ('Long name', long))
+        result = references + (('Short name', short), ('Long name', long))
+        message = references[0][1]
+        prefix = 'InfoMsg_EventTitle_'
+        notice_id = message.label.removeprefix(prefix) if message.label.startswith(prefix) else str(row_id)
+        body = resolve(label=f'InfoMsg_EventDesc_{notice_id}')
+        if body.hash_id is not None or body.us or body.jp or body.translated:
+            result += (('Announcement body', body),)
+        return title, result
+    if schema.kind == 'Ranking rules':
+        mission = dict(references)['Mission']
+        if mission.label.startswith('MissionId_RankEvent'):
+            description = resolve(label=mission.label.replace('MissionId_', 'Mission_', 1))
+            if description.hash_id is not None or description.us or description.jp or description.translated:
+                references += (('Mission description', description),)
     return references[0][1] if references else TextReference(None), references
 
 

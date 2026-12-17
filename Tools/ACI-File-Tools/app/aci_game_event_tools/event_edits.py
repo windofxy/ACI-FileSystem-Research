@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from app.aci_text_tools.ace_table_parser import LVST_COLUMN_INFO_SIZE, parse_ace_table_bytes
+from .archive_events import ArchiveEvents
 from .event_parser import EventDataset, EventRow
 from .event_time import EventWindow
 
@@ -18,14 +19,14 @@ def row_key(row: EventRow) -> EventRowKey:
 
 
 def export_targets(
-    dataset: EventDataset, edits: dict[EventRowKey, EventWindow], destination: Path,
+    dataset: EventDataset | ArchiveEvents, edits: dict[EventRowKey, EventWindow], destination: Path,
 ) -> dict[Path, Path]:
     base = destination.resolve()
-    if base.is_relative_to(dataset.root.resolve()):
-        raise ValueError('Select an export folder outside the loaded TSS tree.')
+    if any(base.is_relative_to(folder.resolve()) for folder in dataset.input_folders):
+        raise ValueError('Select an export folder outside the input folders.')
     targets = {}
     for source, *_ in edits:
-        target = base / source.relative_to(dataset.root)
+        target = base / dataset.export_relative(source)
         if not target.resolve().is_relative_to(base):
             raise ValueError(f'Output path leaves the export folder: {target}')
         if target.is_dir():
@@ -71,7 +72,7 @@ def _patch_file(data: bytes, source: Path, edits: list[tuple[EventRow, EventWind
 
 
 def export_events(
-    dataset: EventDataset, edits: dict[EventRowKey, EventWindow], destination: Path, replace: set[Path], report,
+    dataset: EventDataset | ArchiveEvents, edits: dict[EventRowKey, EventWindow], destination: Path, replace: set[Path], report,
 ) -> list[Path]:
     targets = export_targets(dataset, edits, destination)
     records = {row_key(row): row for group in dataset.rows.values() for row in group if row.window is not None}
@@ -87,7 +88,7 @@ def export_events(
         work = Path(temporary)
         for index, (source, target) in enumerate(targets.items()):
             report(index, len(targets), source.name)
-            data = source.read_bytes()
+            data = dataset.read_source(source)
             if sha256(data).hexdigest() != dataset.file_hashes[source]:
                 raise ValueError(f'Source LVST changed after loading. Reload it before exporting: {source}')
             staged = work / target.relative_to(destination)

@@ -79,6 +79,8 @@ def export_edited_ace_table(
     edits: dict[tuple[int, int], str],
     display_mode: str,
     output_path: str | Path,
+    *,
+    source_data: bytes | None = None,
 ) -> Path:
     validation = validate_ace_table_edits(container, edits, display_mode)
     if not validation.ok:
@@ -89,7 +91,7 @@ def export_edited_ace_table(
         )
 
     source_path = Path(container.source_file)
-    data = bytearray(source_path.read_bytes())
+    data = bytearray(source_path.read_bytes() if source_data is None else source_data)
 
     row_by_index = {row.index: row for row in container.rows}
     column_by_hash = {column.hash_id: column for column in container.columns}

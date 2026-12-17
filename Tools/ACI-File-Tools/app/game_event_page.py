@@ -1,45 +1,34 @@
 from __future__ import annotations
 
-from pathlib import Path
-
 from nicegui import ui
 
+from app.aci_game_event_tools.archive_events import ANNOUNCEMENT_ROOT, DROP_ROOT, INFO_ROOT, ArchiveEvents, load_archive_events
 from app.aci_game_event_tools.event_edits import EventRowKey, export_events, export_targets, row_key
-from app.aci_game_event_tools.event_parser import EVENT_KINDS, EventDataset, EventRow, RuntimeEvents, hash_text, load_events
+from app.aci_game_event_tools.event_parser import EVENT_KINDS, EventRow, hash_text
 from app.aci_game_event_tools.event_time import EventWindow, parse_window
-from app.aci_game_event_tools.tss_runtime import TSS_PROFILE_LABELS, package_number, suggest_tss_profile
-from app.ui_common import OUTPUT_DIR, EntryTable, Tasks, columns, confirm, key_values, local_path, path_field, pick_path, show_error
+from app.aci_game_event_tools.tss_runtime import TSS_PROFILE_LABELS
+from app.ui_common import OUTPUT_DIR, ArchiveInputs, EntryTable, Tasks, columns, confirm, key_values, pick_path, show_error
 
 
 class GameEventPage:
     def __init__(self, tasks: Tasks, open_table) -> None:
         self.tasks = tasks
         self.open_table = open_table
-        self.dataset: EventDataset | None = None
-        self.runtime: RuntimeEvents | None = None
+        self.dataset: ArchiveEvents | None = None
         self.groups: list[list[EventRow]] = []
         self.selection: int | None = None
         self.edits: dict[EventRowKey, EventWindow] = {}
         self.kind = EVENT_KINDS[0]
 
         with ui.column().classes('panel w-full gap-3'):
-            self.source = path_field('Unpacked TSS folder', mode='folder', start=OUTPUT_DIR)
-            self.source.on('keydown.enter', self.load)
-            with ui.expansion('Text sources', icon='translate').classes('w-full'):
-                with ui.row().classes('w-full items-center no-wrap gap-1'):
-                    self.act_source = path_field('External ACT file or folder', mode='file', suffix='.act', start=OUTPUT_DIR)
-                    ui.button(icon='drive_file_move', on_click=self.choose_act_folder).props(
-                        'round flat aria-label="Browse ACT folder"',
-                    ).tooltip('Browse ACT folder')
-                with ui.element('div').classes('form-grid'):
-                    self.act_json = path_field('Full Game ACT JSON', mode='file', suffix='.json', start=OUTPUT_DIR)
-                    self.paratranz = path_field('ParaTranz JSON', mode='file', suffix='.json', start=OUTPUT_DIR)
+            self.inputs = ArchiveInputs(self.load)
             with ui.row().classes('w-full items-center gap-2'):
                 ui.button('Load configuration', icon='folder_open', on_click=self.load).props('unelevated')
                 self.export_button = ui.button('Export modified LVST', icon='file_download', on_click=self.export).props('outline')
                 self.reset_all_button = ui.button('Clear pending edits', on_click=self.reset_all).props('flat')
                 self.warnings_button = ui.button('Load warnings', on_click=self.warnings).props('flat')
-            self.status = ui.label('Choose an unpacked TSS package or a folder containing packages.').classes('muted break-all')
+            self.status = ui.label('Choose a PAC folder, a TSS folder, or both.').classes('muted break-all')
+            self.source_status = ui.label().classes('muted break-words')
             self.edits_status = ui.label('').classes('muted')
 
         self.tabs = ui.tabs(value=self.kind, on_change=self.change_kind).props('align=left no-caps').classes('w-full')
@@ -49,16 +38,10 @@ class GameEventPage:
         with ui.element('div').classes('inspection-layout'):
             with ui.column().classes('panel min-w-0 gap-3'):
                 with ui.row().classes('w-full items-center gap-2'):
-                    self.packages = ui.select({'': 'All packages'}, label='Package', value='', on_change=self.refresh).props('outlined dense').classes('grow min-w-40')
                     self.mode = ui.select(
-                        {'content': 'Group matching fields', 'runtime': 'Runtime TSS roots', 'raw': 'Raw rows'},
+                        {'content': 'Group matching fields', 'raw': 'Raw rows'},
                         label='View', value='content', on_change=self.refresh,
                     ).props('outlined dense').classes('grow min-w-40')
-                    self.profile = ui.select(
-                        TSS_PROFILE_LABELS,
-                        label='TSS load profile', value='region_0', on_change=self.refresh,
-                    ).props('outlined dense').classes('grow min-w-40')
-                self.runtime_status = ui.label('').classes('muted break-words')
                 self.query = ui.input('Search ID, title or source', on_change=self.refresh).props('outlined dense debounce=160').classes('w-full')
                 self.table = EntryTable(
                     (('id_label', 'ID'), ('title', 'Title / record'), ('start', 'Start'), ('end', 'End'), ('source', 'Source')),
@@ -69,44 +52,32 @@ class GameEventPage:
                 ui.label('Record details').classes('panel-title')
                 self.details = ui.column().classes('w-full gap-3')
         self.update_edits()
-        self.profile.set_visibility(False)
-        self.runtime_status.set_visibility(False)
+        self.source_status.set_visibility(False)
         self.warnings_button.disable()
         self.select(None)
-
-    async def choose_act_folder(self) -> None:
-        path = await pick_path(self.act_source.value, mode='folder', start=OUTPUT_DIR)
-        if path is not None:
-            self.act_source.set_value(str(path))
 
     async def load(self) -> None:
         if self.edits and not await confirm('Load another configuration?', 'The current dataset has pending edits.', 'Load configuration'):
             return
         try:
-            source = local_path(self.source.value)
-            optional = [
-                local_path(field.value) if field.value.strip() else None
-                for field in (self.act_source, self.act_json, self.paratranz)
-            ]
+            pac, tss, profile, preload = self.inputs.values()
         except ValueError as error:
             show_error('Load game events', str(error))
             return
-        dataset = await self.tasks.run(
-            'Reading game event configuration', lambda report: load_events(source, *optional, report=report), cancellable=True,
-        )
+        dataset = await self.tasks.run('Reading game event configuration', lambda report: load_archive_events(
+            pac, tss, profile, preload_slot_15=preload, report=report,
+        ), cancellable=True)
         if dataset is None:
             return
         self.dataset = dataset
         self.edits.clear()
         self.selection = None
-        self.packages.set_options({'': 'All packages', **{name: name for name in dataset.packages}}, value='')
-        available = {package_number(name) for name in dataset.roots_by_package}
-        self.profile.set_value(suggest_tss_profile(available))
         self.warnings_button.set_enabled(bool(dataset.warnings))
         self.status.set_text(
-            f'{len(dataset.packages):,} packages · {len(dataset.rows["Schedules"]):,} schedule rows · '
-            f'{dataset.act_count:,} ACT files · {dataset.table_count:,} LVST files'
+            f'{len(dataset.rows["Schedules"]):,} schedules · {len(dataset.rows["Ranking rules"]):,} ranking rules · '
+            f'{len(dataset.rows["Challenges"]):,} challenges'
         )
+        self.show_sources(dataset, TSS_PROFILE_LABELS[profile])
         self.update_edits()
         self.refresh()
 
@@ -135,32 +106,19 @@ class GameEventPage:
         return f'{next(iter(proxies))} (rule menu)' if len(proxies) == 1 else row.title_label
 
     def refresh(self) -> None:
-        runtime_requested = self.mode.value == 'runtime'
-        self.profile.set_visibility(runtime_requested)
-        self.packages.set_visibility(not runtime_requested)
-        self.runtime_status.set_visibility(runtime_requested)
         dataset = self.dataset
         if dataset is None:
             return
         selected = self.selected_rows()
         key = row_key(selected[0]) if selected else None
-        self.runtime = dataset.runtime_view(self.profile.value) if runtime_requested and dataset.roots_by_package else None
-        if self.runtime is not None:
-            rows = self.runtime.rows[self.kind]
-            self.show_runtime_status(self.runtime)
-        elif runtime_requested:
-            rows = []
-            self.runtime_status.set_text('Runtime view requires unpacked folders named NPWR04428_00-<slot>.')
-        else:
-            rows = [row for row in dataset.rows[self.kind] if not self.packages.value or row.package == self.packages.value]
-
-        query = self.query.value.strip().casefold()
+        rows = dataset.rows[self.kind]
+        query = (self.query.value or '').strip().casefold()
         groups = {}
         for row in rows:
             content = (row.content_key, self.window(row)) if self.mode.value == 'content' else row_key(row)
             groups.setdefault(content, []).append(row)
         self.groups = [
-            sorted(group, key=lambda row: (-package_number(row.package), row.relative.as_posix(), row.index))
+            sorted(group, key=lambda row: (row.package, row.relative.as_posix(), row.index))
             for group in groups.values()
             if not query or any(self.matches(row, query) for row in group)
         ]
@@ -187,24 +145,23 @@ class GameEventPage:
         self.table.replace(display_rows, selected_index)
         self.select(selected_index)
 
-    def show_runtime_status(self, runtime: RuntimeEvents) -> None:
+    def show_sources(self, dataset: ArchiveEvents, profile: str) -> None:
         labels = []
-        for name, hash_id in (('Info', 0x3F20632F), ('Drop', 0x761B5E0D), ('ACT', 0x58CF00C0)):
-            root = runtime.roots.get(hash_id)
-            if hash_id in runtime.unresolved:
-                status = 'missing or invalid FHM metadata'
-            elif root is None:
-                status = 'unavailable'
-            else:
-                status = f'#{package_number(root.package)}' + (' (deleted)' if root.deleted else '')
-            labels.append(f'{name} {status}')
-        if runtime.missing_slots:
-            slots = ', '.join(str(slot) for slot in runtime.missing_slots)
-            labels.append(f'Incomplete input · missing slot(s) {slots}')
-        self.runtime_status.set_text(' · '.join(labels))
+        if dataset.slots:
+            order = ' → '.join(map(str, dataset.slots))
+            labels.append(f'{profile.split(" · ", 1)[0]} · TSS order {order}')
+        for name, hash_id in (('Info', INFO_ROOT), ('Drop', DROP_ROOT), ('Announcements', ANNOUNCEMENT_ROOT)):
+            root = dataset.roots.get(hash_id)
+            source = root.relative_path + (' (deleted)' if root.header.is_deleted else '') if root else 'unavailable'
+            labels.append(f'{name} · {source}')
+        if dataset.missing_slots:
+            labels.append(f'Missing TSS slots {", ".join(map(str, dataset.missing_slots))}')
+        self.source_status.set_text(' | '.join(labels))
+        self.source_status.set_visibility(True)
 
     def links(self, row: EventRow, kind: str, target: int | None = None) -> list[EventRow]:
-        return (self.runtime or self.dataset).links(row, kind, target)
+        assert self.dataset is not None
+        return self.dataset.links(row, kind, target)
 
     def matches(self, row: EventRow, query: str) -> bool:
         candidates = [str(row.record_id), str(row.parent_id) if row.parent_id is not None else '', self.title(row), row.source_label]
@@ -216,7 +173,7 @@ class GameEventPage:
         window = self.window(row)
         return (
             (window.date_from or 99999999, window.time_from) if window is not None else (0, 0),
-            row.record_id, -package_number(row.package), row.index,
+            row.record_id, row.package, row.index,
         )
 
     def selected_rows(self) -> list[EventRow]:
@@ -235,7 +192,7 @@ class GameEventPage:
             row = rows[0]
             ui.label(f'{row.record_id} · {self.title(row)}').classes('item-title break-words')
             with ui.row().classes('w-full gap-2'):
-                ui.button('Inspect LVST', icon='table_rows', on_click=lambda: self.open_table(row.source)).props('flat dense')
+                ui.button('Inspect LVST', icon='table_rows', on_click=lambda: self.inspect(row)).props('flat dense')
                 if row.window is not None:
                     ui.button('Edit window', icon='edit_calendar', on_click=lambda: self.edit_window(rows)).props('outline dense')
                 if any(row_key(item) in self.edits for item in rows):
@@ -269,7 +226,8 @@ class GameEventPage:
                                 ('Translation', ref.translated), ('US', ref.us), ('JP', ref.jp),
                             ) if value]
                             if values:
-                                key_values(values)
+                                with ui.column().classes('w-full whitespace-pre-wrap'):
+                                    key_values(values)
             if row.values:
                 with ui.expansion('Configuration fields').classes('w-full'):
                     key_values((f'{name} ({hash_text(hash_id)})', value) for name, hash_id, value in row.values if value is not None)
@@ -280,7 +238,7 @@ class GameEventPage:
             rules = self.links(row, 'Ranking rules')
             challenges = self.links(row, 'Challenges')
             with ui.expansion(f'Ranking rules ({len(rules)})').classes('w-full'):
-                self.link_table(rules, lambda _: 'Same root and ID' if self.runtime else 'Same package and ID')
+                self.link_table(rules, lambda _: 'Same root and ID')
             with ui.expansion(f'Challenges ({len(challenges)})', value=bool(challenges)).classes('w-full'):
                 def relation(challenge):
                     other = self.window(challenge)
@@ -301,7 +259,7 @@ class GameEventPage:
 
     def link_table(self, rows: list[EventRow], describe) -> None:
         if not rows:
-            ui.label('No matching rows in this source package.').classes('muted')
+            ui.label('No matching rows in the effective archive.').classes('muted')
             return
         entries = [
             dict(id=index, record=row.record_id, row=row.index, title=self.title(row), relation=describe(row))
@@ -317,6 +275,13 @@ class GameEventPage:
             rows = self.groups[event.args]
             if rows[0].window is not None:
                 await self.edit_window(rows)
+
+    async def inspect(self, row: EventRow) -> None:
+        assert self.dataset is not None
+        dataset = self.dataset
+        data = await self.tasks.run('Reading LVST from archive', lambda _: dataset.read_source(row.source))
+        if data is not None:
+            await self.open_table(row.source, source_data=data)
 
     async def edit_window(self, rows: list[EventRow]) -> None:
         first = rows[0]
