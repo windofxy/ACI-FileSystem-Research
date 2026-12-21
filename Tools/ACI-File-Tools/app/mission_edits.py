@@ -7,6 +7,7 @@ from pathlib import Path
 from struct import pack, pack_into
 from tempfile import TemporaryDirectory
 
+from app.aci_hash import aci_hash
 from app.aci_text_tools.ace_table_parser import LVST_COLUMN_INFO_SIZE, parse_ace_table_bytes
 from app.aci_text_tools.ace_text_builder import ACETextJsonImport, build_ace_text_binary
 from app.aci_text_tools.ace_text_parser import parse_ace_text_data
@@ -198,15 +199,6 @@ def build_mission_table(dataset: MissionList, edits: dict[int, Mission], copies:
         if (row.values[MISSION_NAME], row.values[MISSION_ID]) != (planned.code, planned.mission_id):
             raise ValueError(f'The new row did not survive rebuilding: {planned.code}.')
     return result
-
-
-def aci_hash(label: str) -> int:
-    value = 0xFFFFFFFF
-    for byte in label.encode('ascii'):
-        value ^= byte << 24
-        for _ in range(8):
-            value = ((value << 1) ^ (0x04C11DB7 if value & 0x80000000 else 0)) & 0xFFFFFFFF
-    return value ^ 0xFFFFFFFF
 
 
 def patch_mission_text(

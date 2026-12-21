@@ -10,7 +10,9 @@ from threading import Lock
 
 from nicegui import ui
 
-from app.aci_font_tools.ace_text_charset import replace_ace_text_codepoints, replaceable, scan_ace_text_charsets
+from app.aci_font_tools.ace_text_charset import (
+    includes_unresolved_ace_text_codepoints, replace_ace_text_codepoints, replaceable, scan_ace_text_charsets,
+)
 from app.aci_font_tools.atlas_generator import AtlasResult, build_ascii_charset, generate_atlas, save_result
 from app.aci_font_tools.uifont_archive import plan_atlas_metadata
 from app.aci_font_tools.uifont_builder import (
@@ -33,7 +35,7 @@ _FONT_SAVE_LOCK = Lock()
 def default_preset(name: str = 'Default') -> dict:
     return dict(
         preset_name=name, template_uifont_path='', output_dir=str(OUTPUT_DIR / 'fonts'), selected_font_path='',
-        ace_text_reference_dir='', tss_reference_dir='', override_uifont_priority=False,
+        ace_text_reference_dir='', ace_text_content_dir='', tss_reference_dir='', override_uifont_priority=False,
         max_width=1024, max_height=1024, pixel_size=32, padding=1, selected_block_index=None,
         standalone_charset_codepoints=ASCII.copy(), template_font_configs=[], imported_font_blocks=[],
     )
@@ -42,11 +44,17 @@ def default_preset(name: str = 'Default') -> dict:
 def read_presets(payload: object) -> tuple[list[dict], int]:
     if not isinstance(payload, dict):
         raise ValueError('Font presets must be a JSON object.')
+    def restore(preset: dict, name: str) -> dict:
+        restored = {**default_preset(name), **preset}
+        if 'ace_text_content_dir' not in preset:
+            restored['ace_text_content_dir'] = preset.get('ace_text_reference_dir', '')
+        return restored
+
     presets = payload.get('presets')
     if not isinstance(presets, list) or not presets:
-        return [{**default_preset(str(payload.get('export_folder') or 'Default')), **payload}], 0
+        return [restore(payload, str(payload.get('export_folder') or 'Default'))], 0
     restored = [
-        {**default_preset(f'Preset {index + 1}'), **preset}
+        restore(preset, f'Preset {index + 1}')
         for index, preset in enumerate(presets) if isinstance(preset, dict)
     ] or [default_preset()]
     index = payload.get('selected_preset')
@@ -213,6 +221,7 @@ class UIFontCreatePage:
             with ui.row().classes('w-full items-center gap-2'):
                 with ui.column().classes('flex-1 min-w-0'):
                     self.ace_text_reference = path_field('ACEText reference folder', mode='folder', start=OUTPUT_DIR)
+                    self.ace_text_content = path_field('ACEText content folder', mode='folder', start=OUTPUT_DIR)
                 with ui.column().classes('items-end gap-0'):
                     ui.button('Import Codepoint by ACEText', on_click=self.import_ace_text_charset).props('outline no-caps')
                     self.override_uifont_priority = ui.checkbox('Set priority above reference UIFonts')
@@ -294,6 +303,7 @@ class UIFontCreatePage:
             preset_name=self.preset_name.value.strip() or 'Default', template_uifont_path=template_path,
             output_dir=self.output.value.strip(), selected_font_path=self.font.value.strip(),
             ace_text_reference_dir=self.ace_text_reference.value.strip(),
+            ace_text_content_dir=self.ace_text_content.value.strip(),
             tss_reference_dir=self.tss_reference.value.strip(),
             override_uifont_priority=self.override_uifont_priority.value,
             max_width=int(self.width.value or 0), max_height=int(self.height.value or 0),
@@ -308,7 +318,7 @@ class UIFontCreatePage:
 
     def payload(self) -> dict:
         self.presets[self.active_preset] = self.capture_preset()
-        return dict(version=2, selected_preset=self.active_preset, presets=self.presets)
+        return dict(version=3, selected_preset=self.active_preset, presets=self.presets)
 
     def update_preset_list(self) -> None:
         options = {index: str(preset.get('preset_name') or f'Preset {index + 1}') for index, preset in enumerate(self.presets)}
@@ -323,6 +333,7 @@ class UIFontCreatePage:
             self.output.set_value(str(preset.get('output_dir') or OUTPUT_DIR / 'fonts'))
             self.template_path.set_value(str(preset.get('template_uifont_path') or ''))
             self.ace_text_reference.set_value(str(preset.get('ace_text_reference_dir') or ''))
+            self.ace_text_content.set_value(str(preset.get('ace_text_content_dir') or ''))
             self.tss_reference.set_value(str(preset.get('tss_reference_dir') or ''))
             self.override_uifont_priority.set_value(preset.get('override_uifont_priority') is True)
             self.font.set_value(str(preset.get('selected_font_path') or ''))
@@ -632,47 +643,62 @@ class UIFontCreatePage:
     async def import_ace_text_charset(self) -> None:
         title = 'Import Codepoint by ACEText'
         template = self.template
+        reference_value, content_value = self.ace_text_reference.value, self.ace_text_content.value
         try:
             if template is None or local_path(self.template_path.value).resolve() != Path(template.source_file).resolve():
                 raise ValueError('Load the selected UIFONT template first.')
-            root = local_path(self.ace_text_reference.value)
+            reference = local_path(reference_value)
+            content = local_path(content_value)
         except ValueError as error:
             show_error(title, str(error))
             return
-        reference_template = template
-        if self.imported_font_blocks:
-            original_count = len(template.blocks) - len(self.imported_font_blocks)
-            reference_template = replace(template, blocks=template.blocks[:original_count])
         result = await self.tasks.run(
-            'Scanning ACEText reference folder', lambda report: scan_ace_text_charsets(root, reference_template, report),
+            'Resolving ACEText font bindings', lambda report: scan_ace_text_charsets(reference, content, template, report),
             cancellable=True,
         )
         if result is None:
             return
-        if self.template is not template:
-            show_error(title, 'The UIFONT template changed during the scan. Run the import again.')
+        if (
+            self.template is not template or self.ace_text_reference.value != reference_value
+            or self.ace_text_content.value != content_value
+        ):
+            show_error(title, 'The template or folders changed during the scan. Run the import again.')
             return
 
         self.capture_block()
         matched = set()
+        updated_font_names = set()
         changed = 0
+        unresolved_added = 0
         for config in self.configs.values():
-            codepoints = result.by_font.get(config.font_name)
-            if not codepoints:
+            codepoints = result.by_font.get(config.font_name, set())
+            include_unresolved = includes_unresolved_ace_text_codepoints(config.font_name)
+            if not codepoints and not (include_unresolved and result.unresolved_codepoints):
                 continue
-            matched.add(config.font_name)
-            updated = replace_ace_text_codepoints(config.charset_codepoints, codepoints)
-            changed += updated != config.charset_codepoints
+            if config.font_name in result.by_font:
+                matched.add(config.font_name)
+            current = config.charset_codepoints
+            imported = set(codepoints)
+            if include_unresolved:
+                unresolved_added += len(result.unresolved_codepoints - set(current))
+                imported.update(result.unresolved_codepoints)
+            updated = replace_ace_text_codepoints(current, imported, result.unresolved_codepoints)
+            if updated != current:
+                changed += 1
+                updated_font_names.add(config.font_name)
             config.charset_codepoints = updated
-        if self.active_block in self.configs and self.configs[self.active_block].font_name in matched:
+        if self.active_block in self.configs and self.configs[self.active_block].font_name in updated_font_names:
             self.load_block()
         if changed:
             self.invalidate_preview()
 
-        summary = f'{result.file_count:,} ACEText files scanned · {changed:,} font blocks changed'
+        summary = (
+            f'{result.file_count:,} ACEText files · {result.matched_count:,} entries matched'
+            f' · {changed:,} font blocks changed · {unresolved_added:,} unresolved codepoints added to R40-and-smaller blocks'
+        )
         self.status.set_text(summary)
         skipped = sorted(result.by_font.keys() - matched)
-        if skipped or result.unresolved or result.ambiguous_count:
+        if skipped or result.unresolved:
             with ui.dialog() as dialog, ui.card().classes('operation-card'):
                 ui.label(title).classes('panel-title')
                 ui.label(summary)
@@ -680,10 +706,9 @@ class UIFontCreatePage:
                     if skipped:
                         ui.label('Fonts without an editable block in this template')
                         ui.label('\n'.join(skipped)).classes('muted whitespace-pre-wrap break-all')
-                    if result.ambiguous_count:
-                        ui.label(f'{result.ambiguous_count:,} ACT files contributed to multiple candidate fonts.')
                     if result.unresolved:
-                        ui.label('ACT files with no matching UIFONT group')
+                        ui.label(f'{result.unresolved_count:,} entries with missing or ambiguous font bindings')
+                        ui.label('Unresolved codepoints were added to every editable R40-or-smaller font block.')
                         ui.label('\n'.join(result.unresolved)).classes('muted whitespace-pre-wrap break-all')
                 ui.button('Close', on_click=dialog.close).props('flat').classes('self-end')
             dialog.on('hide', dialog.delete)

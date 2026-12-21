@@ -7,7 +7,7 @@ import unittest
 from app.pack_dates import PackDates, load_pack_dates
 from app.pac_builder import pack_directory_to_pac, preview_pac_pack_info
 from app.pac_parser import (
-    _DPL_HEADER_STRUCT, _FHM_HEADER_STRUCT, get_item_payload, parse_fhm_container, parse_pac_file, parse_tss_file,
+    _DPL_HEADER_STRUCT, _FHM_HEADER_STRUCT, get_child_container, get_item_payload, parse_fhm_container, parse_pac_file, parse_tss_file,
     read_fhm_blob,
 )
 from app.packer import archive_output_path, pack_archive
@@ -100,6 +100,43 @@ class PackDatesTest(unittest.TestCase):
 
         dates = load_pack_dates((self.reference, tss_reference))
         self.assertEqual([dates.for_root(hash_id) for hash_id in (1, 2, 3)], [2024022901, dates.current, 2025010101])
+
+    def test_sparse_source_completes_roots_for_pac_and_compact_tss(self):
+        original = self.source / '0x00000001'
+        nested = original / '0'
+        nested.mkdir()
+        nested.with_suffix('.metadata.json').write_text(
+            json.dumps({'FHMItemHeader': {'Index': 0, 'ItemType': 1}}), encoding='utf-8',
+        )
+        for folder, index, data in ((nested, 0, b'old'), (nested, 1, b'nested sibling'), (original, 1, b'root sibling')):
+            (folder / f'{index}.bin').write_bytes(data)
+            (folder / f'{index}.metadata.json').write_text(json.dumps({
+                'FHMItemHeader': {'Index': index, 'ItemType': 0},
+                'FHMItemDataHeader': {'Size': len(data), 'MemoryIndex': 0, 'MemoryType': 0, 'Alignment': 16},
+            }), encoding='utf-8')
+        sparse = self.base / 'sparse'
+        changed = sparse / '0x00000001/0/0.bin'
+        changed.parent.mkdir(parents=True)
+        changed.write_bytes(b'new contents')
+        (sparse / '0x00000002').mkdir()
+
+        for kind in ('PAC', 'TSS'):
+            with self.subTest(format=kind):
+                target = self.base / f'sparse.{kind.lower()}'
+                pack_archive(kind, sparse, target, None, overwrite=False, unpacked_reference=self.source,
+                             compact_diff=(kind == 'TSS'))
+                archive = parse_pac_file(target) if kind == 'PAC' else parse_tss_file(target).pac_file
+                hashes = [header.hash_id for header in archive.fhm_headers]
+                self.assertEqual(hashes, [1, 2] if kind == 'PAC' else [1])
+                self.assertEqual(archive.fhm_headers[0].date_raw, load_pack_dates().current)
+                blob = read_fhm_blob(archive, archive.fhm_headers[0])
+                root = parse_fhm_container(blob)
+                child = get_child_container(blob, root, 0)
+                self.assertEqual([get_item_payload(blob, item) for item in child.items], [b'new contents', b'nested sibling'])
+                self.assertEqual(get_item_payload(blob, root.items[1]), b'root sibling')
+
+        self.assertEqual(list(sparse.rglob('*.json')), [])
+        self.assertEqual((nested / '0.bin').read_bytes(), b'old')
 
     def test_packer_writes_one_tss_at_the_requested_file_path(self):
         write_reference(self.reference / 'DATA00.PAC', [(1, 2024123107, False)])

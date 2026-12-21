@@ -49,7 +49,10 @@ class TSSBatchSource:
     packages: list[TSSPackSource]
 
 
-def load_tss_pack_source(path: str | Path) -> TSSPackSource:
+def load_tss_pack_source(
+    path: str | Path, *, reference_dir: Path | None = None,
+    progress_callback: Callable[[int, int, str], None] | None = None,
+) -> TSSPackSource:
     source_dir = Path(path)
     if not source_dir.exists():
         raise FileNotFoundError(f"TSS source directory does not exist: {source_dir}")
@@ -60,7 +63,7 @@ def load_tss_pack_source(path: str | Path) -> TSSPackSource:
     if not _TSS_NAME_RE.fullmatch(tss_name):
         raise ValueError(f"Invalid TSS source directory name: {tss_name}")
 
-    archive_source = load_pac_pack_source(source_dir)
+    archive_source = load_pac_pack_source(source_dir, progress_callback, reference_dir=reference_dir)
     archive_metadata = archive_source.archive_metadata or {}
     wrapper = archive_metadata.get("TSS")
     if wrapper is None:

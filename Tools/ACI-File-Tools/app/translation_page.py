@@ -185,6 +185,7 @@ class TranslationPage:
     def __init__(self, tasks: Tasks) -> None:
         self.tasks = tasks
         self.sources: list[SourceEditor] = []
+        self.merge_settings: dict | None = None
         with ui.column().classes('panel w-full gap-3'):
             self.paratranz = path_field('ParaTranz JSON', mode='file', suffix='.json')
             with ui.row().classes('w-full items-center gap-2'):
@@ -240,6 +241,8 @@ class TranslationPage:
         if not isinstance(payload, dict):
             raise ValueError('Translation config must be a JSON object.')
         sources = read_sources(payload)
+        settings = payload.get('merge')
+        self.merge_settings = settings if isinstance(settings, dict) else None
         self.paratranz.set_value(str(payload.get('paratranz_path') or ''))
         target = payload.get('target_language')
         fallback = payload.get('fallback_language')
@@ -251,10 +254,13 @@ class TranslationPage:
             self.append_source(source)
 
     def config(self) -> dict:
-        return dict(
+        payload = dict(
             paratranz_path=self.paratranz.value.strip(), target_language=self.target.value,
             fallback_language=self.fallback.value, sources=[asdict(source.value()) for source in self.sources],
         )
+        if self.merge_settings is not None:
+            payload['merge'] = self.merge_settings
+        return payload
 
     async def load_config(self) -> None:
         path = await pick_path(TRANSLATION_CONFIG, mode='file', suffix='.json')

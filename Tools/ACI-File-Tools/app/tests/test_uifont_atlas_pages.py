@@ -146,6 +146,29 @@ class UIFontAtlasPagesTest(unittest.TestCase):
         self.assertFalse((self.tex_root / '1.metadata.json').exists())
         self.assertEqual(len(json.loads(self.root_metadata.read_text())['FHMMemoryRange[]']), 2)
 
+    def test_sparse_atlas_can_inherit_metadata_and_append_pages(self):
+        sparse = self.base / 'sparse'
+        font_output = sparse / self.root.name / '1'
+        font_output.mkdir(parents=True)
+        save_font(self.result, font_output, set())
+        for sidecar in sparse.rglob('*.metadata.json'):
+            sidecar.unlink()
+
+        output = self.base / 'sparse-font.tss'
+        pack_archive('TSS', sparse, output, None, overwrite=False, compact_diff=True, unpacked_reference=self.base)
+        archive = parse_tss_file(output).pac_file
+        header = archive.fhm_headers[0]
+        blob = read_fhm_blob(archive, header)
+        containers = parse_fhm_container(blob)
+        self.assertEqual(get_item_payload(blob, containers.items[0]), b'prefix')
+        for index in (1, 1, 1):
+            containers = get_child_container(blob, containers, index)
+        appended = get_child_container(blob, containers, 1)
+        texture = font_output / '1/1/1/1.nut'
+        self.assertEqual(get_item_payload(blob, appended.items[1]), texture.read_bytes())
+        self.assertEqual(header.memory_ranges[2].memory_type, 1)
+        self.assertEqual(list(sparse.rglob('*.metadata.json')), [])
+
     def test_rejects_glyph_that_references_an_undeclared_page(self):
         (self.font_dir / '0.uifont').write_bytes(uifont_bytes(1, 1))
         with self.assertRaisesRegex(ValueError, 'uses atlas page 1, but the font declares 1 pages'):

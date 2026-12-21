@@ -5,20 +5,29 @@ import re
 
 from nicegui import ui
 
-from app.aci_text_tools.ace_text_merge import MergePlan, MergeSource, apply_merge, prepare_merge
+from app.aci_text_tools.ace_text_merge import SHARED_ACTS, FolderMergePlan, apply_merge, prepare_folder_merge
 from app.localization import read_json
-from app.translation_page import TRANSLATION_CONFIG, TranslationSource, read_sources
+from app.translation_page import TRANSLATION_CONFIG, read_sources
 from app.ui_common import OUTPUT_DIR, Tasks, columns, confirm, local_path, path_field, show_error
 
 
-MISSION_PRESET = re.compile(r'(?:Campaign \d+|Multiplayer \S+) Localization', re.IGNORECASE)
+def relative_act_path(value: str) -> Path:
+    path = local_path(value)
+    for index, part in enumerate(path.parts):
+        if re.fullmatch(r'0x[0-9a-f]{1,8}', part, re.IGNORECASE):
+            relative = Path(*path.parts[index:])
+            if relative.suffix.lower() == '.act' and '..' not in relative.parts:
+                return relative
+            break
+    raise ValueError(f'The configured ACT path must include its FHM root hash: {path}')
 
 
 class ACETextMergePage:
     def __init__(self, tasks: Tasks) -> None:
         self.tasks = tasks
-        self.sources: dict[int, TranslationSource] = {}
-        self.plan: MergePlan | None = None
+        self.plan: FolderMergePlan | None = None
+        self.revision = 0
+
         with ui.column().classes('panel w-full gap-3'):
             with ui.row().classes('w-full items-center gap-2'):
                 with ui.column().classes('grow gap-0'):
@@ -26,138 +35,148 @@ class ACETextMergePage:
                     self.config.set_value(str(TRANSLATION_CONFIG))
                 ui.button('Load config', icon='folder_open', on_click=self.load_config).props('outline')
             with ui.element('div').classes('form-grid'):
-                self.base = ui.select({}, label='Base translated ACT', with_input=True).props('outlined dense').classes('w-full')
-                self.output = path_field('Merged ACT output', mode='save', suffix='.act', start=OUTPUT_DIR)
-            self.restore = ui.checkbox('Restore selected translated ACTs from the configured originals')
+                self.output = path_field('Output folder containing translated ACTs', mode='folder', start=OUTPUT_DIR)
+                self.reference = path_field('Original ACT reference folder (required)', mode='folder', start=OUTPUT_DIR)
+            self.restore = ui.checkbox('Restore included ACTs from the reference folder after merging')
+            ui.label(
+                'Both shared ACTs keep their current translations. Excluding a shared ACT skips it as a source.',
+            ).classes('muted')
             with ui.row().classes('w-full items-center gap-2'):
                 ui.button('Preview merge', icon='preview', on_click=self.preview).props('unelevated')
                 self.apply = ui.button('Apply merge', icon='merge', on_click=self.apply_plan).props('outline')
                 self.apply.disable()
-            self.status = ui.label('Load a Translate configuration and select the ACTs to merge.').classes('muted break-all')
+            self.status = ui.label('Choose the reference and output folders.').classes('muted break-all')
 
         with ui.column().classes('panel w-full gap-2'):
             with ui.row().classes('w-full items-center gap-2'):
-                ui.label('Translated ACTs').classes('panel-title grow')
-                ui.button('Select campaign and multiplayer', on_click=self.select_missions).props('flat')
-                ui.button('Clear selection', on_click=self.clear_selection).props('flat')
+                ui.label('ACTs to exclude from merging').classes('panel-title grow')
+                ui.button('Clear exclusions', on_click=self.clear_exclusions).props('flat')
             self.table = ui.table(
-                columns=columns(('description', 'Description'), ('path', 'Translated ACT')),
-                rows=[], row_key='id', selection='multiple', pagination=15, on_select=self.invalidate,
+                columns=columns(('description', 'Description'), ('path', 'ACT path')),
+                rows=[], row_key='path', selection='multiple', pagination=15, on_select=self.invalidate,
             ).classes('w-full')
         self.details = ui.column().classes('w-full gap-2')
         self.config.on_value_change(self.config_changed)
-        self.base.on_value_change(self.base_changed)
+        self.reference.on_value_change(self.invalidate)
         self.output.on_value_change(self.invalidate)
         self.restore.on_value_change(self.invalidate)
         if TRANSLATION_CONFIG.is_file():
             self.load_config()
 
     def invalidate(self) -> None:
+        self.revision += 1
         if self.plan is not None:
-            self.status.set_text('Preview the current selection before applying the merge.')
+            self.status.set_text('Preview the current folders and exclusions before applying the merge.')
         self.plan = None
         self.apply.disable()
         self.details.clear()
 
     def config_changed(self) -> None:
         self.invalidate()
-        self.sources.clear()
-        self.base.set_options({}, value=None)
         self.table.update_rows([])
+        self.table.selected = []
         self.status.set_text('Load the selected configuration.')
 
     def load_config(self) -> None:
-        self.invalidate()
+        self.config_changed()
         try:
-            sources = read_sources(read_json(local_path(self.config.value)))
+            payload = read_json(local_path(self.config.value))
+            sources = read_sources(payload)
+            settings = payload.get('merge', {})
+            if not isinstance(settings, dict):
+                raise ValueError('The merge configuration must be a JSON object.')
+            reference = settings.get('reference_dir', '')
+            output = settings.get('output_dir', '')
+            restore = settings.get('restore_originals', False)
+            excluded_paths = settings.get('excluded_acts', [])
+            if not isinstance(reference, str) or not isinstance(output, str) or not isinstance(restore, bool):
+                raise ValueError('Merge folders must be paths and restore_originals must be a boolean.')
+            if not isinstance(excluded_paths, list) or any(not isinstance(path, str) for path in excluded_paths):
+                raise ValueError('excluded_acts must be a list of ACT paths.')
+            excluded = {relative_act_path(path).as_posix().casefold() for path in excluded_paths}
+            rows = []
+            found = set()
+            for source in sources:
+                if not source.output_path:
+                    continue
+                path = relative_act_path(source.output_path).as_posix()
+                if path.casefold() in found:
+                    raise ValueError(f'Duplicate configured ACT path: {path}')
+                found.add(path.casefold())
+                rows.append({'description': source.description or path, 'path': path})
         except (AttributeError, OSError, TypeError, ValueError) as error:
             show_error('Load ACEText Translate configuration', str(error))
             return
-        self.sources = {index: source for index, source in enumerate(sources) if source.act_path and source.output_path}
-        options = {index: source.description or Path(source.output_path).name for index, source in self.sources.items()}
-        base = next((index for index, title in options.items() if title == 'HUD Localization'), next(iter(options), None))
-        self.base.set_options(options, value=base)
-        self.base_changed()
-        self.select_missions()
-        self.status.set_text(f'Loaded {len(options):,} ACT sources.')
+        self.table.update_rows(rows)
+        self.table.selected = [row for row in rows if row['path'].casefold() in excluded]
+        self.reference.set_value(reference)
+        self.output.set_value(output)
+        self.restore.set_value(restore)
+        self.status.set_text(f'Loaded {len(rows):,} ACTs · {len(self.table.selected):,} excluded.')
 
-    def base_changed(self) -> None:
-        self.invalidate()
-        ids = {row['id'] for row in self.table.selected}
-        self.table.update_rows([
-            {'id': index, 'description': source.description, 'path': source.output_path}
-            for index, source in self.sources.items() if index != self.base.value
-        ])
-        self.table.selected = [row for row in self.table.rows if row['id'] in ids]
-        selected = self.sources.get(self.base.value)
-        self.output.set_value(selected.output_path if selected is not None else '')
-
-    def select_missions(self) -> None:
-        self.table.selected = [row for row in self.table.rows if MISSION_PRESET.fullmatch(row['description'])]
-        self.invalidate()
-
-    def clear_selection(self) -> None:
+    def clear_exclusions(self) -> None:
         self.table.selected = []
         self.invalidate()
 
     async def preview(self) -> None:
         self.invalidate()
         try:
-            selected = self.sources.get(self.base.value)
-            if selected is None:
-                raise ValueError('Select a base translated ACT.')
-            base = local_path(selected.output_path)
+            if not self.table.rows:
+                raise ValueError('Load an ACEText Translate configuration with ACT sources first.')
+            reference = local_path(self.reference.value)
             output = local_path(self.output.value)
-            if output.suffix.casefold() != '.act':
-                raise ValueError('The merge output must use the .act extension.')
-            if output.resolve() in {local_path(source.act_path).resolve() for source in self.sources.values()}:
-                raise ValueError('Choose an output path that preserves the configured original ACTs.')
-            ids = {row['id'] for row in self.table.selected}
-            sources = [
-                MergeSource(source.description, local_path(source.act_path), local_path(source.output_path))
-                for index, source in self.sources.items() if index in ids
-            ]
         except ValueError as error:
             show_error('Preview ACEText merge', str(error))
             return
-
+        revision = self.revision
+        excluded = {row['path'] for row in self.table.selected}
+        sources = [(row['description'], Path(row['path'])) for row in self.table.rows if row['path'] not in excluded]
         restore = self.restore.value
-        self.plan = await self.tasks.run(
-            'Previewing ACEText merge', lambda report: prepare_merge(base, sources, output, restore=restore, report=report),
+        plan = await self.tasks.run(
+            'Previewing ACEText merge',
+            lambda report: prepare_folder_merge(reference, output, sources, restore=restore, report=report),
             cancellable=True,
         )
-        if self.plan is None:
+        if revision != self.revision:
+            return
+        if plan is None:
             self.status.set_text('Preview did not complete.')
             return
-        plan = self.plan
+        self.plan = plan
         self.status.set_text(
-            f'{len(sources):,} source ACTs · {plan.merged_hashes:,} merged hashes · '
-            f'{plan.added_rows:,} added rows · {len(plan.conflicts):,} skipped hashes · '
-            f'{len(plan.restore):,} files to restore',
+            f'{len(sources):,} included ACTs · {len(excluded):,} excluded · '
+            f'{len(plan.restore):,} ACTs to restore · {len(plan.delete):,} ACTs to delete',
         )
-        with self.details, ui.column().classes('panel w-full gap-2'):
-            ui.label(f'DataVersion {plan.data_version} · {plan.repeated_rows:,} additional rows with repeated hashes')
-            if plan.conflicts:
-                ui.label('Skipped hashes').classes('text-warning')
-                ui.table(
-                    columns=columns(('conflict', 'Conflict')),
-                    rows=[{'id': i, 'conflict': conflict} for i, conflict in enumerate(plan.conflicts)],
-                    row_key='id', pagination=10,
-                ).classes('w-full')
-            ui.label(str(plan.output)).classes('muted break-all')
-            self.apply.enable()
+        with self.details:
+            for (name, _), target in zip(SHARED_ACTS, plan.outputs, strict=True):
+                with ui.column().classes('panel w-full gap-2'):
+                    ui.label(name).classes('panel-title')
+                    ui.label(
+                        f'{target.added_rows:,} added rows · {len(target.conflicts):,} skipped hashes · '
+                        f'DataVersion {target.data_version}',
+                    )
+                    if target.conflicts:
+                        ui.table(
+                            columns=columns(('conflict', 'Skipped hash and reason')),
+                            rows=[{'id': i, 'conflict': conflict} for i, conflict in enumerate(target.conflicts)],
+                            row_key='id', pagination=10,
+                        ).classes('w-full')
+                    ui.label(str(target.output)).classes('muted break-all')
+        self.apply.enable()
 
     async def apply_plan(self) -> None:
         plan = self.plan
         if plan is None:
             return
-        skipped = f'\n{len(plan.conflicts):,} conflicting hashes will be skipped.' if plan.conflicts else ''
-        if not await confirm(
-            'Apply ACEText merge?',
-            f'{plan.output}\n{len(plan.restore):,} translated ACTs will be restored from their originals. '
-            f'Replaced files will be backed up.{skipped}',
-            'Write ACTs',
-        ):
+        messages = [str(target.output) for target in plan.outputs]
+        messages.append(f'{len(plan.restore):,} ACTs will be restored from the reference folder.')
+        messages.append(f'{len(plan.delete):,} ACTs without metadata will be deleted.')
+        if plan.delete:
+            messages.append('FHM directories left empty by these deletions will be removed.')
+        if plan.restore and any(target.conflicts for target in plan.outputs):
+            messages.append('Included ACTs with skipped hashes will also be restored.')
+        messages.append('Replaced files will be backed up.')
+        if not await confirm('Apply ACEText merge?', '\n'.join(messages), 'Write ACTs'):
             return
         if plan is not self.plan:
             return
@@ -166,13 +185,13 @@ class ACETextMergePage:
         )
         if result is None:
             return
-        self.plan = None
         self.apply.disable()
+        self.plan = None
         backup, = result
         if backup is None:
-            self.status.set_text('The output and selected files already match the preview.')
+            self.status.set_text('The shared and included ACTs already match the preview.')
         else:
             self.status.set_text(
-                f'Wrote {plan.output} · Restored {len(plan.restore):,} ACTs · '
-                f'Skipped {len(plan.conflicts):,} hashes · Backup {backup}',
+                f'Applied merge to both shared ACTs · Restored {len(plan.restore):,} ACTs · '
+                f'Deleted {len(plan.delete):,} ACTs · Backup {backup}',
             )

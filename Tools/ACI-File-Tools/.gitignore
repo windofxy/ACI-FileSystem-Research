@@ -17,4 +17,5 @@ htmlcov/
 
 /config/uifont_creation_config.json
 /config/ace_text_translation_config.json
+/config/pac_tss_packer_config.json
 /config/lua-java/

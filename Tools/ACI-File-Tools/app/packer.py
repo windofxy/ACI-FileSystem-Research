@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import fields, replace
+from dataclasses import asdict, dataclass, fields, replace
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,13 +9,42 @@ from nicegui import ui
 
 from app.archive_workspace import hash_label
 from app.fhm_builder import flatten_built_items, pack_directory_to_fhm, preview_directory_fhm_info, scan_directory_as_fhm_source
+from app.localization import CONFIG_DIR, read_json, write_json
 from app.pack_dates import load_pack_dates
 from app.pac_builder import pack_directory_to_pac
 from app.pac_parser import format_ace_date_rev, format_memory_type
 from app.rpcs3_slot15 import SLOT_15_PATCH, slot_15_patch_path
-from app.tss_builder import load_tss_pack_source, pack_directory_to_tss, preview_tss_pack_info
+from app.tss_builder import TSSPackSource, load_tss_pack_source, pack_directory_to_tss, preview_tss_pack_info
 from app.tss_diff import prepare_compact_tss
 from app.ui_common import OUTPUT_DIR, EntryTable, Tasks, bytes_label, columns, confirm, key_values, local_path, metrics, path_field, show_error
+
+
+PACKER_CONFIG = CONFIG_DIR / 'pac_tss_packer_config.json'
+
+
+@dataclass(frozen=True)
+class PackerConfig:
+    source_folder: str = ''
+    output_path: str = ''
+    unpacked_reference_folder: str = ''
+    pac_reference_folder: str = ''
+    tss_reference_folder: str = ''
+    compact_diff: bool = False
+    rpcs3_patch: bool = False
+
+    @classmethod
+    def load(cls, path: Path) -> PackerConfig:
+        payload = read_json(path)
+        if not isinstance(payload, dict):
+            raise ValueError('Packer configuration must be a JSON object.')
+        values = {}
+        for field in fields(cls):
+            default = field.default
+            value = payload.get(field.name, default)
+            if not isinstance(value, type(default)):
+                raise ValueError(f'{field.name} must be a {type(default).__name__}.')
+            values[field.name] = value
+        return cls(**values)
 
 
 def archive_output_path(value: str, format_name: str) -> Path:
@@ -33,15 +62,20 @@ def archive_output_path(value: str, format_name: str) -> Path:
 def pack_archive(
     format_name: str, source, target: Path, report, *, overwrite: bool, reference_dirs: tuple[Path, ...] = (),
     rpcs3_patch: bool = False, overwrite_patch: bool = False, compact_diff: bool = False,
+    unpacked_reference: Path | None = None,
 ) -> Path:
     if rpcs3_patch and format_name != 'TSS':
         raise ValueError('The RPCS3 startup patch requires a TSS output.')
     if compact_diff and format_name != 'TSS':
         raise ValueError('The compact diff requires a TSS output.')
     patch_path = slot_15_patch_path(target) if rpcs3_patch else None
+    if format_name in ('PAC', 'TSS') and (unpacked_reference is not None or compact_diff):
+        if not isinstance(source, TSSPackSource) or unpacked_reference is not None:
+            folder = source if isinstance(source, (str, Path)) else source.source_dir
+            reference = unpacked_reference or getattr(source, 'reference_dir', None)
+            source = load_tss_pack_source(folder, reference_dir=reference, progress_callback=report)
     if compact_diff:
-        source_folder = source if isinstance(source, (str, Path)) else source.source_dir
-        source, dates = prepare_compact_tss(load_tss_pack_source(source_folder), reference_dirs, report)
+        source, dates = prepare_compact_tss(source, reference_dirs, report)
     else:
         dates = load_pack_dates(reference_dirs, report) if format_name in ('PAC', 'TSS') else None
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -56,7 +90,8 @@ def pack_archive(
                 tss_source = replace(tss_source, wrapper_bytes=b'')
             pack_directory_to_tss(tss_source, staged_file, report, dates=dates)
         elif format_name == 'PAC':
-            pack_directory_to_pac(source, staged_file, report, dates=dates)
+            archive = source.archive_source if isinstance(source, TSSPackSource) else source
+            pack_directory_to_pac(archive, staged_file, report, dates=dates)
         else:
             pack_directory_to_fhm(source, staged_file)
 
@@ -99,25 +134,48 @@ class PackerPage:
         self.info = None
         self.default_target: Path | None = None
         self.reference_fields: list[ui.input] = []
+        self.unpacked_reference: ui.input | None = None
         self.rpcs3_patch: ui.checkbox | None = None
         self.compact_diff: ui.checkbox | None = None
+        settings = PackerConfig()
+        status = 'Choose a source folder and load its preview.'
+        if not standalone:
+            try:
+                settings = PackerConfig.load(PACKER_CONFIG)
+                status = 'Loaded packer configuration. Preview the source before packing.'
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError) as error:
+                status = f'Could not load {PACKER_CONFIG.name} · {error}'
         with ui.column().classes('panel w-full gap-3'):
             with ui.element('div').classes('form-grid'):
                 self.source_field = path_field('Source folder', mode='folder')
                 if standalone:
                     self.output_field = path_field('Output FHM', mode='save', suffix='.fhm', start=OUTPUT_DIR)
                 else:
+                    self.source_field.set_value(settings.source_folder)
                     self.output_field = path_field('Output path', mode='save', start=OUTPUT_DIR)
+                    self.output_field.set_value(settings.output_path)
                     self.output_field.props('placeholder="File path for PAC or TSS"')
-                    for name in ('PAC', 'TSS'):
+                    self.unpacked_reference = path_field('Unpacked reference folder (required)', mode='folder', start=OUTPUT_DIR)
+                    self.unpacked_reference.set_value(settings.unpacked_reference_folder)
+                    self.unpacked_reference.on('keydown.enter', self.preview)
+                    self.unpacked_reference.on_value_change(self.invalidate_preview)
+                    for name, value in (('PAC', settings.pac_reference_folder), ('TSS', settings.tss_reference_folder)):
                         field = path_field(f'{name} reference folder (optional)', mode='folder')
+                        field.set_value(value)
                         field.on('keydown.enter', self.preview)
                         field.on_value_change(self.invalidate_preview)
                         self.reference_fields.append(field)
             if not standalone:
-                self.compact_diff = ui.checkbox('Compact TSS diff (use original reference archives)', on_change=self.invalidate_preview)
-                self.rpcs3_patch = ui.checkbox('Preload slot 15 before startup resources (RPCS3 patch, NPUB31347 02.11)')
-                self.rpcs3_patch.set_visibility(False)
+                self.compact_diff = ui.checkbox(
+                    'Compact TSS diff', value=settings.compact_diff,
+                    on_change=self.invalidate_preview,
+                )
+                self.rpcs3_patch = ui.checkbox(
+                    'Preload slot 15 before startup resources (RPCS3 patch, NPUB31347 02.11)', value=settings.rpcs3_patch,
+                )
+                self.update_patch_option()
                 self.output_field.on_value_change(self.update_patch_option)
             with ui.row().classes('w-full items-center gap-3'):
                 ui.button('Preview', icon='manage_search', on_click=self.preview).props('outline')
@@ -125,12 +183,34 @@ class PackerPage:
                     name: ui.button(f'Pack {name}', icon='inventory_2', on_click=partial(self.pack, name)).props('unelevated')
                     for name in (('FHM',) if standalone else ('PAC', 'TSS'))
                 }
+                if not standalone:
+                    ui.button('Save config', icon='save', on_click=self.save_config).props('flat')
                 self.update_pack_buttons()
-                self.status = ui.label('Choose a source folder and load its preview.').classes('muted break-all')
+                self.status = ui.label(status).classes('muted break-all')
             self.source_field.on('keydown.enter', self.preview)
             self.source_field.on_value_change(self.change_source)
         self.summary = ui.column().classes('w-full gap-3')
         self.render_preview()
+
+    async def save_config(self) -> None:
+        assert self.compact_diff is not None and self.rpcs3_patch is not None
+        pac_reference, tss_reference = self.reference_values()
+        settings = PackerConfig(
+            source_folder=(self.source_field.value or '').strip(),
+            output_path=(self.output_field.value or '').strip(),
+            unpacked_reference_folder=self.unpacked_reference_value(),
+            pac_reference_folder=pac_reference,
+            tss_reference_folder=tss_reference,
+            compact_diff=self.compact_diff.value,
+            rpcs3_patch=self.rpcs3_patch.value,
+        )
+
+        def save(_):
+            write_json(PACKER_CONFIG, asdict(settings))
+            return PACKER_CONFIG
+
+        if await self.tasks.run('Saving packer configuration', save) is not None:
+            ui.notify(f'Saved {PACKER_CONFIG.name}.', type='positive')
 
     def change_source(self) -> None:
         self.invalidate_preview()
@@ -163,12 +243,19 @@ class PackerPage:
     def reference_values(self) -> tuple[str, ...]:
         return tuple((field.value or '').strip() for field in self.reference_fields)
 
+    def unpacked_reference_value(self) -> str:
+        return (self.unpacked_reference.value or '').strip() if self.unpacked_reference is not None else ''
+
     async def preview(self) -> None:
         source_value = self.source_field.value
         reference_values = self.reference_values()
+        unpacked_value = self.unpacked_reference_value()
         compact_diff = self.compact_diff is not None and self.compact_diff.value
         try:
             path = local_path(source_value)
+            if not self.standalone and not unpacked_value:
+                raise ValueError('Choose an unpacked reference folder.')
+            unpacked_reference = local_path(unpacked_value) if unpacked_value else None
             reference_dirs = tuple(local_path(value) for value in reference_values if value)
         except ValueError as error:
             show_error('Load packer source', str(error))
@@ -179,7 +266,7 @@ class PackerPage:
             if self.standalone:
                 source = scan_directory_as_fhm_source(path)
                 return source, preview_directory_fhm_info(source)
-            source = load_tss_pack_source(path)
+            source = load_tss_pack_source(path, reference_dir=unpacked_reference, progress_callback=report)
             if compact_diff:
                 compact, dates = prepare_compact_tss(source, reference_dirs, report)
                 return source, preview_tss_pack_info(compact, dates=dates)
@@ -187,7 +274,8 @@ class PackerPage:
             return source, preview_tss_pack_info(source, dates=dates)
 
         result = await self.tasks.run('Previewing FHM' if self.standalone else 'Previewing PAC and TSS', read)
-        if result is None or source_value != self.source_field.value or reference_values != self.reference_values():
+        if (result is None or source_value != self.source_field.value or reference_values != self.reference_values()
+                or unpacked_value != self.unpacked_reference_value()):
             return
         if self.compact_diff is not None and compact_diff != self.compact_diff.value:
             return
@@ -216,7 +304,7 @@ class PackerPage:
                     if self.standalone:
                         ui.label('Files become Normal items. Subfolders become Child FHM containers.').classes('muted')
                     else:
-                        ui.label('Use one archive folder exported by the Explorer with its metadata JSON files.').classes('muted')
+                        ui.label('The source can contain only changed files. Missing items and metadata come from the unpacked reference.').classes('muted')
             elif self.standalone:
                 self.render_fhm()
             else:
@@ -324,10 +412,12 @@ class PackerPage:
             return
         output_value = self.output_field.value
         reference_values = self.reference_values()
+        unpacked_value = self.unpacked_reference_value()
         write_patch = format_name == 'TSS' and self.rpcs3_patch is not None and self.rpcs3_patch.value
         compact_diff = self.compact_diff is not None and self.compact_diff.value
         try:
             target = local_path(output_value) if self.standalone else archive_output_path(output_value, format_name)
+            unpacked_reference = None if self.standalone else local_path(unpacked_value)
             reference_dirs = tuple(local_path(value) for value in reference_values if value)
             patch_path = slot_15_patch_path(target) if write_patch else None
         except ValueError as error:
@@ -344,7 +434,8 @@ class PackerPage:
         existing = {path for path in outputs if path.exists()}
         if existing and not await confirm('Overwrite existing output?', '\n'.join(map(str, sorted(existing))), 'Overwrite'):
             return
-        if source is not self.source or output_value != self.output_field.value or reference_values != self.reference_values():
+        if (source is not self.source or output_value != self.output_field.value or reference_values != self.reference_values()
+                or unpacked_value != self.unpacked_reference_value()):
             return
         if format_name == 'TSS' and self.rpcs3_patch is not None and write_patch != self.rpcs3_patch.value:
             return
@@ -356,6 +447,7 @@ class PackerPage:
             lambda report: pack_archive(
                 format_name, pack_source, target, report, overwrite=target in existing, reference_dirs=reference_dirs,
                 rpcs3_patch=write_patch, overwrite_patch=patch_path in existing, compact_diff=compact_diff,
+                unpacked_reference=unpacked_reference,
             ),
         )
         if path is not None:

@@ -74,8 +74,8 @@ def index() -> None:
                     ExplorerPage(tasks, standalone=name == 'FHM Explorer')
                 elif name == 'Mission':
                     MissionPage(tasks)
-                elif name.endswith('Packer'):
-                    PackerPage(tasks, standalone=name == 'FHM Packer')
+                elif name == 'FHM Packer':
+                    PackerPage(tasks, standalone=True)
                 elif name == 'PAC Diff':
                     DiffPage(tasks)
                 elif name == 'UIFont View':
@@ -128,4 +128,8 @@ def index() -> None:
                 title = ui.label().classes('page-title')
                 description = ui.label().classes('page-description')
         body = ui.column().classes('w-full')
+    with body, ui.column().classes('w-full gap-4') as packer_view:
+        PackerPage(tasks)
+    packer_view.set_visibility(False)
+    views['PAC/TSS Packer'] = packer_view
     switch('PAC/TSS Explorer')

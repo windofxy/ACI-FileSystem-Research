@@ -104,6 +104,7 @@ class PACPackSource:
     original_segment_totals: dict[MemorySegmentKey, int]
     compression_headers_metadata: list[dict[str, object]]
     warnings: list[PACPackWarning]
+    reference_root: Path | None = None
 
 
 @dataclass(slots=True)
@@ -116,6 +117,7 @@ class PACArchiveSource:
     warnings: list[PACPackWarning]
     archive_metadata: dict[str, object] | None = None
     compact_layout: bool = False
+    reference_dir: Path | None = None
 
 
 @dataclass(slots=True)
@@ -199,60 +201,73 @@ class _BuiltRoot:
 def load_pac_pack_source(
     path: str | Path,
     progress_callback: Callable[[int, int, str], None] | None = None,
+    *,
+    reference_dir: Path | None = None,
 ) -> PACArchiveSource:
     source_dir = Path(path)
     _validate_directory_path(source_dir)
     archive_metadata = _read_archive_metadata(source_dir)
+    reference_roots = {}
+    if reference_dir is not None:
+        reference_dir = reference_dir.resolve()
+        _validate_directory_path(reference_dir)
+        for name in _pack_root_names(reference_dir):
+            hash_id = int(name, 16)
+            if hash_id in reference_roots:
+                raise ValueError(f"Duplicate FHM root 0x{hash_id:08X} in {reference_dir}.")
+            reference_roots[hash_id] = reference_dir / name
+        if not reference_roots:
+            raise ValueError(f"The unpacked reference folder has no FHM root metadata: {reference_dir}")
 
-    root_names: set[str] = set()
-    for child in sorted(source_dir.iterdir(), key=lambda item: (item.name.casefold(), item.name)):
-        if child.is_dir() and _ROOT_HASH_DIR_RE.fullmatch(child.name) and _root_metadata_path(child).is_file():
-            root_names.add(child.name)
-            continue
+    root_names = _pack_root_names(source_dir, allow_missing_metadata=reference_dir is not None)
+    if root_names:
+        roots = _load_root_sources(source_dir, root_names, progress_callback, reference_roots=reference_roots)
+        mode = "root_directory"
+    else:
+        original = reference_roots.get(int(source_dir.name, 16)) if _ROOT_HASH_DIR_RE.fullmatch(source_dir.name) else None
+        roots = [_load_root_source(source_dir, original)]
+        mode = "single_root"
+        if progress_callback is not None:
+            progress_callback(1, 1, source_dir.name)
+    return PACArchiveSource(
+        source_dir=source_dir,
+        mode=mode,
+        roots=roots,
+        total_file_count=sum(root.total_file_count for root in roots),
+        total_container_count=sum(root.total_container_count for root in roots),
+        warnings=[warning for root in roots for warning in root.warnings],
+        archive_metadata=archive_metadata,
+        compact_layout=reference_dir is not None and archive_metadata is None,
+        reference_dir=reference_dir,
+    )
 
+
+def _pack_root_names(directory: Path, *, allow_missing_metadata: bool = False) -> list[str]:
+    folders = {}
+    sidecars = {}
+    for child in directory.iterdir():
+        if (child.is_dir() and _ROOT_HASH_DIR_RE.fullmatch(child.name)
+                and (allow_missing_metadata or _root_metadata_path(child).is_file())):
+            folders[child.name.casefold()] = child.name
         if child.is_file():
             match = _ROOT_METADATA_FILE_RE.fullmatch(child.name)
             if match is not None:
-                root_names.add(match.group(1))
-
-    if root_names:
-        roots = _load_root_sources(source_dir, sorted(root_names, key=str.casefold), progress_callback)
-        total_file_count = sum(root.total_file_count for root in roots)
-        total_container_count = sum(root.total_container_count for root in roots)
-        warnings = [warning for root in roots for warning in root.warnings]
-        return PACArchiveSource(
-            source_dir=source_dir,
-            mode="root_directory",
-            roots=roots,
-            total_file_count=total_file_count,
-            total_container_count=total_container_count,
-            warnings=warnings,
-            archive_metadata=archive_metadata,
-        )
-
-    single_root = _load_root_source(source_dir)
-    if progress_callback is not None:
-        progress_callback(1, 1, source_dir.name)
-    return PACArchiveSource(
-        source_dir=source_dir,
-        mode="single_root",
-        roots=[single_root],
-        total_file_count=single_root.total_file_count,
-        total_container_count=single_root.total_container_count,
-        warnings=list(single_root.warnings),
-        archive_metadata=archive_metadata,
-    )
+                sidecars[match.group(1).casefold()] = match.group(1)
+    return sorted((sidecars | folders).values(), key=str.casefold)
 
 
 def _load_root_sources(
     base_dir: Path,
     root_names: list[str],
     progress_callback: Callable[[int, int, str], None] | None,
+    *,
+    reference_roots: dict[int, Path] | None = None,
 ) -> list[PACPackSource]:
     roots: list[PACPackSource] = []
+    references = reference_roots or {}
     total = len(root_names)
     for index, root_name in enumerate(root_names, start=1):
-        roots.append(_load_root_source(base_dir / root_name))
+        roots.append(_load_root_source(base_dir / root_name, references.get(int(root_name, 16))))
         if progress_callback is not None:
             progress_callback(index, total, root_name)
     roots.sort(
@@ -304,8 +319,10 @@ def pack_directory_to_pac_bytes(
     return pac_bytes, info
 
 
-def _load_root_source(root_dir: Path) -> PACPackSource:
+def _load_root_source(root_dir: Path, reference_root: Path | None = None) -> PACPackSource:
     root_metadata_path = _root_metadata_path(root_dir)
+    if not root_metadata_path.exists() and reference_root is not None:
+        root_metadata_path = _root_metadata_path(reference_root)
     if not root_metadata_path.is_file():
         raise FileNotFoundError(
             f"Root metadata file is missing. Expected {root_metadata_path.name} next to {root_dir.name}."
@@ -334,8 +351,9 @@ def _load_root_source(root_dir: Path) -> PACPackSource:
         if root_dir.exists() and not root_dir.is_dir():
             raise ValueError(f"Deleted root metadata points to a non-directory path: {root_dir}")
     else:
-        _validate_directory_path(root_dir)
-        root_container = _scan_container(root_dir, root_dir, root_ranges, {})
+        if root_dir.exists() or reference_root is None or not reference_root.is_dir():
+            _validate_directory_path(root_dir)
+        root_container = _scan_container(root_dir, root_dir, root_ranges, {}, reference_root)
         total_file_count, total_container_count = _count_source_nodes(root_container)
         original_segment_order, original_segment_totals = _collect_segment_layout(root_container, use_current_sizes=False)
         warnings = _collect_pack_warnings(root_dir.name, root_container)
@@ -360,6 +378,7 @@ def _load_root_source(root_dir: Path) -> PACPackSource:
         original_segment_totals=original_segment_totals,
         compression_headers_metadata=[_coerce_mapping(item, root_metadata_path) for item in compression_headers_raw],
         warnings=warnings,
+        reference_root=reference_root,
     )
 
 
@@ -1121,32 +1140,54 @@ def _write_payloads(buffer: bytearray, container: PACContainerSource) -> None:
         _write_payloads(buffer, child_container)
 
 
-def _scan_container(
-    path: Path, root: Path, ranges: list[dict[str, object]], atlas_metadata: dict[Path, dict[str, object]],
-) -> PACContainerSource:
-    relative_path = path.relative_to(root).as_posix() if path != root else ""
-    entries: list[PACEntrySource] = []
-    children = sorted(path.iterdir(), key=lambda item: (item.name.casefold(), item.name))
-    font = next((child for child in children if child.name == "0.uifont" and child.is_file()), None)
-    if font is not None and not font.is_symlink():
-        atlas_metadata.update(plan_atlas_metadata(font, path, ranges))
-
-    for child in children:
+def _container_entries(path: Path | None) -> dict[str, Path]:
+    if path is None or not path.is_dir():
+        return {}
+    entries = {}
+    for child in path.iterdir():
         if child.name.endswith(".metadata.json"):
             continue
         if child.is_symlink():
             raise ValueError(f"Symbolic links are not supported inside PAC packer source trees: {child}")
+        key = _entry_metadata_path(child).name.casefold()
+        if key in entries:
+            raise ValueError(f"Multiple FHM items in {path} use the sidecar {key}.")
+        entries[key] = child
+    return entries
 
-        metadata_path = _entry_metadata_path(child)
+
+def _scan_container(
+    path: Path, root: Path, ranges: list[dict[str, object]], atlas_metadata: dict[Path, dict[str, object]],
+    reference: Path | None = None,
+) -> PACContainerSource:
+    relative_path = path.relative_to(root).as_posix() if path != root else ""
+    entries: list[PACEntrySource] = []
+    originals = _container_entries(reference)
+    local_directory_exists = path.is_dir()
+    children = originals | _container_entries(path if local_directory_exists else None)
+
+    def locate(file: Path) -> Path:
+        if reference is not None and (not local_directory_exists or not file.exists()):
+            return reference / file.relative_to(path)
+        return file
+
+    font = path / "0.uifont"
+    if any(child.name == font.name and child.is_file() for child in children.values()):
+        atlas_metadata.update(plan_atlas_metadata(font, path, ranges, locate=locate))
+
+    for key, child in sorted(children.items()):
+        logical_path = path / child.name
+        metadata_path = path / _entry_metadata_path(child).name
         metadata = atlas_metadata.get(metadata_path)
         if metadata is None:
+            metadata_path = locate(metadata_path)
             if not metadata_path.is_file():
-                raise FileNotFoundError(f"Metadata sidecar is missing for {child}. Expected {metadata_path.name}.")
+                raise FileNotFoundError(f"Metadata sidecar is missing for {logical_path}. Expected {metadata_path}.")
             metadata = _read_json(metadata_path)
         header_meta = _require_mapping(metadata, "FHMItemHeader", metadata_path)
         item_index = _require_int(header_meta, "Index", metadata_path)
         item_type = _require_int(header_meta, "ItemType", metadata_path)
-        child_relative = child.relative_to(root).as_posix()
+        child_relative = logical_path.relative_to(root).as_posix()
 
         if child.is_file():
             if item_type != _FHM_ITEM_TYPE_NORMAL:
@@ -1171,13 +1212,16 @@ def _scan_container(
         if child.is_dir():
             if item_type != _FHM_ITEM_TYPE_CHILD:
                 raise ValueError(f"{metadata_path.name} describes item type {item_type}, but {child.name} is a directory.")
+            original = originals.get(key)
             entries.append(
                 PACEntrySource(
                     index=item_index,
                     display_name=child.name,
                     relative_path=child_relative,
                     item_type=item_type,
-                    child_container=_scan_container(child, root, ranges, atlas_metadata),
+                    child_container=_scan_container(
+                        logical_path, root, ranges, atlas_metadata, original if original and original.is_dir() else None,
+                    ),
                 )
             )
             continue
