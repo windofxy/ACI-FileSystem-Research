@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import fields
+import os
 from pathlib import Path
 
 from nicegui import ui
@@ -16,31 +17,86 @@ from app.aci_text_tools.ace_text_builder import (
     export_utf16be_charset_code_units,
 )
 from app.aci_text_tools.ace_text_parser import (
+    ENCODED_ACT_TEXT_LABEL,
     build_ace_text_export_entries, export_ace_text_json, export_ace_text_paratranz_json,
-    export_ace_text_total_json, export_ace_text_total_paratranz_json, parse_ace_text,
+    export_ace_text_total_json, export_ace_text_total_paratranz_json, is_encoded_act_text, parse_ace_text,
 )
 from app.localization import choose_output, read_json, write_file, write_json
+from app.pac_parser import list_resource_type_infos
 from app.ui_common import INPUT_DIR, OUTPUT_DIR, EntryTable, Tasks, columns, confirm, key_values, local_path, path_field, pick_path, show_error
+
+
+_OTHER_FHM_EXTENSIONS = ({info.extension for info in list_resource_type_infos()} | {'.file'}) - {'.act'}
+_ITEM_METADATA_SUFFIX = '.metadata.json'
+_PARATRANZ_LANGUAGES = frozenset({'US', 'JP'})
 
 
 def is_act_file(path: Path) -> bool:
     try:
-        with path.open('rb') as stream:
+        with path.open('rb', buffering=0) as stream:
             return stream.read(4) == b'ACT\x00'
     except OSError:
         return False
 
 
+def _existing_paratranz_progress(path: Path) -> tuple[dict[str, str], dict[str, object]]:
+    try:
+        rows = read_json(path)
+    except FileNotFoundError:
+        return {}, {}
+    if not isinstance(rows, list):
+        raise ValueError('Existing ParaTranz JSON must be an array of entries.')
+
+    translations = {}
+    stages = {}
+    for index, row in enumerate(rows, 1):
+        if not isinstance(row, dict) or not isinstance(key := row.get('key'), str) or not key:
+            raise ValueError(f'Existing ParaTranz entry {index} is missing a string key.')
+        translation = row.get('translation', '')
+        if not isinstance(translation, str):
+            raise ValueError(f'Existing ParaTranz entry {key!r} has a non-string translation.')
+        if translation and translations.setdefault(key, translation) != translation:
+            raise ValueError(f'Existing ParaTranz key {key!r} has conflicting translations.')
+        if 'stage' in row and stages.setdefault(key, row['stage']) != row['stage']:
+            raise ValueError(f'Existing ParaTranz key {key!r} has conflicting stages.')
+    return translations, stages
+
+
 def export_text_batch(source: Path, target: Path, paratranz: bool, report) -> tuple[int, list[str]]:
-    paths = sorted(
-        (path for path in source.rglob('*') if path.is_file() and is_act_file(path)),
-        key=lambda path: tuple(part.casefold() for part in path.relative_to(source).parts),
-    )
+    paths = []
+    for index, (folder, _, names) in enumerate(os.walk(source)):
+        if index % 256 == 0:
+            report(0, 0, f'Finding ACEText files · {Path(folder).relative_to(source)}')
+        folded_names = {name.casefold() for name in names}
+        for name in names:
+            folded = name.casefold()
+            if folded.endswith(_ITEM_METADATA_SUFFIX):
+                continue
+            stem, extension = os.path.splitext(folded)
+            # FHM exports assign extensions from the payload magic. Loose files still need probing.
+            if extension in _OTHER_FHM_EXTENSIONS and stem.isdecimal() and stem + _ITEM_METADATA_SUFFIX in folded_names:
+                continue
+            path = Path(folder, name)
+            if is_act_file(path):
+                paths.append(path)
+    paths.sort(key=lambda path: tuple(part.casefold() for part in path.relative_to(source).parts))
     if not paths:
         raise ValueError(f'No ACEText files found in {source}.')
     export = export_ace_text_paratranz_json if paratranz else export_ace_text_json
     export_total = export_ace_text_total_paratranz_json if paratranz else export_ace_text_total_json
     suffix = '.paratranz.json' if paratranz else '.json'
+    total = target / ('Total' + suffix)
+    options = {}
+    if paratranz:
+        try:
+            translations, stages = _existing_paratranz_progress(total)
+        except (OSError, ValueError) as error:
+            raise ValueError(f'Cannot read translation progress from {total}: {error}') from error
+        options.update(translations=translations, stages=stages)
+
+    def export_file(output, writer, data):
+        write_file(output, lambda staged: writer(data, staged, **options))
+
     failures = []
     entries = []
     written = set()
@@ -51,14 +107,21 @@ def export_text_batch(source: Path, target: Path, paratranz: bool, report) -> tu
         try:
             if output.name.casefold() in written or output.resolve() == path.resolve():
                 raise ValueError(f'Conflicting export path: {output}')
-            container = parse_ace_text(path)
-            write_file(output, lambda staged: export(container, staged))
+            container = parse_ace_text(path, code_unit_languages=_PARATRANZ_LANGUAGES if paratranz else None)
+            export_file(output, export, container)
             written.add(output.name.casefold())
             entries.extend(build_ace_text_export_entries(container))
         except (OSError, ValueError) as error:
             failures.append(f'{relative} · {error}')
     if written:
-        write_file(target / ('Total' + suffix), lambda staged: export_total(entries, staged))
+        report(len(paths), len(paths), f'Writing {total.name}')
+        if paratranz and failures and total.exists():
+            failures.append(f'{total.name} · Kept the existing file because the batch was incomplete.')
+        else:
+            try:
+                export_file(total, export_total, entries)
+            except (OSError, ValueError) as error:
+                failures.append(f'{total.name} · {error}')
     return len(written), failures
 
 
@@ -111,7 +174,9 @@ class ACETextPage:
             dict(id=index, hash=f'0x{entry.hash_value:08X}', label=entry.best_label, index=entry.text_index)
             for index, entry in enumerate(self.container.entries)
             if not query or any(query in value.casefold() for value in (
-                entry.hash_label, entry.text_label, f'0x{entry.hash_value:08X}', *entry.values.values(),
+                entry.hash_label, entry.text_label, f'0x{entry.hash_value:08X}',
+                *(ENCODED_ACT_TEXT_LABEL if is_encoded_act_text(entry.value_code_units[language]) else value
+                  for language, value in entry.values.items()),
             ))
         ]
         selected = rows[0]['id'] if rows else None
@@ -142,6 +207,8 @@ class ACETextPage:
             for language, value in entry.values.items():
                 with ui.element('div').classes('text-value'):
                     ui.label(language).classes('text-primary')
+                    if is_encoded_act_text(entry.value_code_units[language]):
+                        value = ENCODED_ACT_TEXT_LABEL
                     ui.label(value).classes('whitespace-pre-wrap break-words')
 
     async def export(self, paratranz: bool) -> None:
@@ -228,10 +295,15 @@ class ACETextPage:
         target = await pick_path(OUTPUT_DIR, mode='folder', start=OUTPUT_DIR)
         if target is None:
             return
-        if target.exists() and any(target.iterdir()) and not await confirm(
-            'Export into this folder?', f'Matching JSON files may be overwritten in {target}.', 'Export',
-        ):
-            return
+        if target.exists() and any(target.iterdir()):
+            message = f'Matching JSON files may be overwritten in {target}.'
+            if paratranz:
+                message = (
+                    f'Regenerate ParaTranz JSON in {target} using translations and stages from Total.paratranz.json. '
+                    'Entries without a translation in Total will be exported with an empty translation.'
+                )
+            if not await confirm('Export into this folder?', message, 'Export'):
+                return
         result = await self.tasks.run('Batch exporting ACEText', lambda report: export_text_batch(source, target, paratranz, report), cancellable=True)
         if result is not None:
             count, failures = result

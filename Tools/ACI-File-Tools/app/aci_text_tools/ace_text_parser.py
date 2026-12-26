@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
+from functools import lru_cache
 import json
+from json.encoder import encode_basestring
 from pathlib import Path
+from struct import unpack_from
 import unicodedata
 
 
 ACT_HEADER_SIZE = 0x24
 ACT_HASH_META_SIZE = 0x0C
+ENCODED_ACT_TEXT_LABEL = '[Encoded ACT text]'
 
 
 @dataclass(frozen=True)
@@ -130,18 +135,24 @@ def _should_escape_code_unit(code_unit: int) -> bool:
 
 
 def _json_string_from_code_units(code_units: list[int]) -> str:
-    parts: list[str] = ['"']
-    for code_unit in code_units:
-        if _should_escape_code_unit(code_unit):
-            parts.append(f"[[U+{code_unit:04X}]]")
-            continue
-        parts.append(json.dumps(chr(code_unit), ensure_ascii=False)[1:-1])
-    parts.append('"')
-    return "".join(parts)
+    return encode_basestring("".join(map(_export_code_unit, code_units)))
+
+
+@lru_cache(maxsize=8192)
+def _export_code_unit(code_unit: int) -> str:
+    if _should_escape_code_unit(code_unit):
+        return f"[[U+{code_unit:04X}]]"
+    return chr(code_unit)
 
 
 def _paratranz_json_string_from_code_units(code_units: list[int]) -> str:
+    if is_encoded_act_text(code_units):
+        return encode_basestring(ENCODED_ACT_TEXT_LABEL)
     return _json_string_from_code_units(code_units)
+
+
+def is_encoded_act_text(code_units: list[int]) -> bool:
+    return len(code_units) >= 2 and code_units[0] == 0xE020 and code_units[1] == 0x0001
 
 
 def build_ulysses_ace_text_json_text(container: ACETextContainer) -> str:
@@ -167,20 +178,36 @@ def build_ulysses_ace_text_json_text(container: ACETextContainer) -> str:
     return "\n".join(lines) + "\n"
 
 
-def build_paratranz_ace_text_json_text(container: ACETextContainer) -> str:
+def _render_paratranz_entries(
+    rows: Iterable[tuple[str, dict[str, list[int]]]],
+    translations: dict[str, str] | None,
+    stages: dict[str, object] | None,
+) -> str:
+    translations = translations or {}
+    stages = stages or {}
     lines: list[str] = ["["]
-    export_entries = build_ace_text_export_entries(container)
-    for entry_index, (key, entry) in enumerate(export_entries):
-        original_units = entry.value_code_units.get("US", [])
-        context_units = entry.value_code_units.get("JP", [])
+    for key, values in rows:
+        original_units = values.get("US", [])
+        context_units = values.get("JP", [])
         lines.append("  {")
-        lines.append(f'    "key": {json.dumps(key, ensure_ascii=False)},')
+        lines.append(f'    "key": {encode_basestring(key)},')
         lines.append(f'    "original": {_paratranz_json_string_from_code_units(original_units)},')
-        lines.append('    "translation": "",')
+        lines.append(f'    "translation": {encode_basestring(translations.get(key, ""))},')
+        if key in stages:
+            lines.append(f'    "stage": {json.dumps(stages[key], ensure_ascii=False)},')
         lines.append(f'    "context": {_paratranz_json_string_from_code_units(context_units)}')
-        lines.append(f"  }}{',' if entry_index < len(export_entries) - 1 else ''}")
+        lines.append("  },")
+    if len(lines) > 1:
+        lines[-1] = "  }"
     lines.append("]")
     return "\n".join(lines) + "\n"
+
+
+def build_paratranz_ace_text_json_text(
+    container: ACETextContainer, *, translations: dict[str, str] | None = None, stages: dict[str, object] | None = None,
+) -> str:
+    rows = ((key, entry.value_code_units) for key, entry in build_ace_text_export_entries(container))
+    return _render_paratranz_entries(rows, translations, stages)
 
 
 def _merge_code_unit_values(
@@ -272,22 +299,12 @@ def build_ulysses_ace_text_total_json_text(export_entries: list[tuple[str, ACETe
     return "\n".join(lines) + "\n"
 
 
-def build_paratranz_ace_text_total_json_text(export_entries: list[tuple[str, ACETextEntry]]) -> str:
-    merged_object = build_ulysses_ace_text_total_json_object(export_entries)
-    lines: list[str] = ["["]
-    merged_items = list(merged_object.items())
-    for entry_index, (key, payload) in enumerate(merged_items):
-        values = payload["Values"]
-        original_units = values.get("US", [])  # type: ignore[union-attr]
-        context_units = values.get("JP", [])  # type: ignore[union-attr]
-        lines.append("  {")
-        lines.append(f'    "key": {json.dumps(key, ensure_ascii=False)},')
-        lines.append(f'    "original": {_paratranz_json_string_from_code_units(original_units)},')
-        lines.append('    "translation": "",')
-        lines.append(f'    "context": {_paratranz_json_string_from_code_units(context_units)}')
-        lines.append(f"  }}{',' if entry_index < len(merged_items) - 1 else ''}")
-    lines.append("]")
-    return "\n".join(lines) + "\n"
+def build_paratranz_ace_text_total_json_text(
+    export_entries: list[tuple[str, ACETextEntry]], *,
+    translations: dict[str, str] | None = None, stages: dict[str, object] | None = None,
+) -> str:
+    rows = ((key, values) for key, _, _, values in _build_merged_total_entries(export_entries))
+    return _render_paratranz_entries(rows, translations, stages)
 
 
 def export_ace_text_json(container: ACETextContainer, path: str | Path) -> Path:
@@ -297,10 +314,14 @@ def export_ace_text_json(container: ACETextContainer, path: str | Path) -> Path:
     return output_path
 
 
-def export_ace_text_paratranz_json(container: ACETextContainer, path: str | Path) -> Path:
+def export_ace_text_paratranz_json(
+    container: ACETextContainer, path: str | Path, *,
+    translations: dict[str, str] | None = None, stages: dict[str, object] | None = None,
+) -> Path:
     output_path = Path(path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(build_paratranz_ace_text_json_text(container), encoding="utf-8")
+    text = build_paratranz_ace_text_json_text(container, translations=translations, stages=stages)
+    output_path.write_text(text, encoding="utf-8", errors="backslashreplace")
     return output_path
 
 
@@ -311,10 +332,14 @@ def export_ace_text_total_json(export_entries: list[tuple[str, ACETextEntry]], p
     return output_path
 
 
-def export_ace_text_total_paratranz_json(export_entries: list[tuple[str, ACETextEntry]], path: str | Path) -> Path:
+def export_ace_text_total_paratranz_json(
+    export_entries: list[tuple[str, ACETextEntry]], path: str | Path, *,
+    translations: dict[str, str] | None = None, stages: dict[str, object] | None = None,
+) -> Path:
     output_path = Path(path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(build_paratranz_ace_text_total_json_text(export_entries), encoding="utf-8")
+    text = build_paratranz_ace_text_total_json_text(export_entries, translations=translations, stages=stages)
+    output_path.write_text(text, encoding="utf-8", errors="backslashreplace")
     return output_path
 
 
@@ -330,22 +355,14 @@ def _be32u(data: bytes, offset: int) -> int:
     return int.from_bytes(data[offset : offset + 4], "big", signed=False)
 
 
-def _read_null_terminated_string(data: bytes, offset: int, encoding: str, unit_size: int) -> str:
+def _read_label(data: bytes, offset: int) -> str:
     if offset == 0:
         return ""
     if offset < 0 or offset >= len(data):
         raise ValueError(f"String offset 0x{offset:X} is outside the ACEText buffer.")
 
-    cursor = offset
-    while cursor + unit_size <= len(data):
-        if data[cursor : cursor + unit_size] == b"\x00" * unit_size:
-            break
-        cursor += unit_size
-
-    raw = data[offset:cursor]
-    if not raw:
-        return ""
-    return raw.decode(encoding, errors="replace")
+    end = data.find(b"\x00", offset)
+    return data[offset:len(data) if end == -1 else end].decode("cp932", errors="replace")
 
 
 def _read_language_name(data: bytes, offset: int) -> str:
@@ -359,15 +376,11 @@ def _read_utf16be_code_units(data: bytes, offset: int) -> list[int]:
     if offset < 0 or offset >= len(data):
         raise ValueError(f"String offset 0x{offset:X} is outside the ACEText buffer.")
 
-    cursor = offset
-    code_units: list[int] = []
-    while cursor + 2 <= len(data):
-        code_unit = int.from_bytes(data[cursor : cursor + 2], "big", signed=False)
-        if code_unit == 0:
-            break
-        code_units.append(code_unit)
-        cursor += 2
-    return code_units
+    end = data.find(b"\x00\x00", offset)
+    while end != -1 and (end - offset) % 2:
+        end = data.find(b"\x00\x00", end + 1)
+    size = ((len(data) if end == -1 else end) - offset) // 2
+    return list(unpack_from(f">{size}H", data, offset))
 
 
 def _decode_utf16be_code_units_for_view(code_units: list[int]) -> str:
@@ -380,12 +393,15 @@ def _decode_utf16be_code_units_for_view(code_units: list[int]) -> str:
     return "".join(chars)
 
 
-def parse_ace_text(path: str | Path) -> ACETextContainer:
+def parse_ace_text(path: str | Path, *, code_unit_languages: frozenset[str] | None = None) -> ACETextContainer:
     source_path = Path(path)
-    return parse_ace_text_data(source_path.read_bytes(), source_path)
+    return parse_ace_text_data(source_path.read_bytes(), source_path, code_unit_languages=code_unit_languages)
 
 
-def parse_ace_text_data(data: bytes, source: str | Path) -> ACETextContainer:
+def parse_ace_text_data(
+    data: bytes, source: str | Path, *, code_unit_languages: frozenset[str] | None = None,
+) -> ACETextContainer:
+    """Parse the ACT; a language selection requests raw code units only for those languages."""
     source_path = Path(source)
     if len(data) < ACT_HEADER_SIZE:
         raise ValueError(f"{source_path.name} is too small to be a valid ACEText file.")
@@ -432,7 +448,7 @@ def parse_ace_text_data(data: bytes, source: str | Path) -> ACETextContainer:
         texts.append(
             ACETextTextRef(
                 text_index=text_index,
-                label=_read_null_terminated_string(data, label_offset, "cp932", 1),
+                label=_read_label(data, label_offset),
                 label_offset=label_offset,
                 text_offsets=text_offsets,
             )
@@ -449,7 +465,7 @@ def parse_ace_text_data(data: bytes, source: str | Path) -> ACETextContainer:
         hash_value = _be32u(data, meta_offset)
         label_offset = _be32(data, meta_offset + 4)
         text_index = _be32(data, meta_offset + 8)
-        hash_label = _read_null_terminated_string(data, label_offset, "cp932", 1)
+        hash_label = _read_label(data, label_offset)
         hash_meta = ACETextHashMeta(
             hash_value=hash_value,
             label=hash_label,
@@ -473,9 +489,13 @@ def parse_ace_text_data(data: bytes, source: str | Path) -> ACETextContainer:
                     language_name = fallback_language_names[language_slot]
                 else:
                     language_name = f"lang_{language_slot}"
-            code_units = _read_utf16be_code_units(data, text_offset)
-            value_code_units[language_name] = code_units
-            values[language_name] = _decode_utf16be_code_units_for_view(code_units)
+            if code_unit_languages is None or language_name in code_unit_languages:
+                code_units = _read_utf16be_code_units(data, text_offset)
+                value_code_units[language_name] = code_units
+                if code_unit_languages is None:
+                    values[language_name] = _decode_utf16be_code_units_for_view(code_units)
+            elif not 0 <= text_offset < len(data):
+                raise ValueError(f"String offset 0x{text_offset:X} is outside the ACEText buffer.")
 
         entries.append(
             ACETextEntry(
