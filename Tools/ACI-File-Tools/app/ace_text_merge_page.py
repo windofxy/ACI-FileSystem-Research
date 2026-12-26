@@ -39,7 +39,7 @@ class ACETextMergePage:
                 self.reference = path_field('Original ACT reference folder (required)', mode='folder', start=OUTPUT_DIR)
             self.restore = ui.checkbox('Restore included ACTs from the reference folder after merging')
             ui.label(
-                'Both shared ACTs keep their current translations. Excluding a shared ACT skips it as a source.',
+                'All shared ACT targets keep their current translations. Excluding a shared ACT skips it as a source.',
             ).classes('muted')
             with ui.row().classes('w-full items-center gap-2'):
                 ui.button('Preview merge', icon='preview', on_click=self.preview).props('unelevated')
@@ -144,7 +144,7 @@ class ACETextMergePage:
             return
         self.plan = plan
         self.status.set_text(
-            f'{len(sources):,} included ACTs · {len(excluded):,} excluded · '
+            f'{len(plan.outputs):,} shared targets · {len(excluded):,} sources excluded · '
             f'{len(plan.restore):,} ACTs to restore · {len(plan.delete):,} ACTs to delete',
         )
         with self.details:
@@ -152,7 +152,8 @@ class ACETextMergePage:
                 with ui.column().classes('panel w-full gap-2'):
                     ui.label(name).classes('panel-title')
                     ui.label(
-                        f'{target.added_rows:,} added rows · {len(target.conflicts):,} skipped hashes · '
+                        f'{target.added_rows:,} added rows · {target.updated_rows:,} updated rows · '
+                        f'{len(target.conflicts):,} skipped hashes · '
                         f'DataVersion {target.data_version}',
                     )
                     if target.conflicts:
@@ -192,6 +193,6 @@ class ACETextMergePage:
             self.status.set_text('The shared and included ACTs already match the preview.')
         else:
             self.status.set_text(
-                f'Applied merge to both shared ACTs · Restored {len(plan.restore):,} ACTs · '
+                f'Applied merge to {len(plan.outputs):,} shared ACTs · Restored {len(plan.restore):,} ACTs · '
                 f'Deleted {len(plan.delete):,} ACTs · Backup {backup}',
             )

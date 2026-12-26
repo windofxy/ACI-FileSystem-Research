@@ -207,19 +207,16 @@ def load_pac_pack_source(
     source_dir = Path(path)
     _validate_directory_path(source_dir)
     archive_metadata = _read_archive_metadata(source_dir)
+    root_names = _pack_root_names(source_dir, allow_missing_metadata=reference_dir is not None)
     reference_roots = {}
     if reference_dir is not None:
         reference_dir = reference_dir.resolve()
         _validate_directory_path(reference_dir)
-        for name in _pack_root_names(reference_dir):
-            hash_id = int(name, 16)
-            if hash_id in reference_roots:
-                raise ValueError(f"Duplicate FHM root 0x{hash_id:08X} in {reference_dir}.")
-            reference_roots[hash_id] = reference_dir / name
-        if not reference_roots:
-            raise ValueError(f"The unpacked reference folder has no FHM root metadata: {reference_dir}")
+        source_roots = [source_dir / name for name in root_names]
+        if not source_roots and _ROOT_HASH_DIR_RE.fullmatch(source_dir.name):
+            source_roots = [source_dir]
+        reference_roots = _index_unpacked_reference(reference_dir, source_roots)
 
-    root_names = _pack_root_names(source_dir, allow_missing_metadata=reference_dir is not None)
     if root_names:
         roots = _load_root_sources(source_dir, root_names, progress_callback, reference_roots=reference_roots)
         mode = "root_directory"
@@ -254,6 +251,41 @@ def _pack_root_names(directory: Path, *, allow_missing_metadata: bool = False) -
             if match is not None:
                 sidecars[match.group(1).casefold()] = match.group(1)
     return sorted((sidecars | folders).values(), key=str.casefold)
+
+
+def _index_unpacked_reference(directory: Path, source_roots: list[Path]) -> dict[int, Path]:
+    roots: dict[int, Path] = {}
+    for name in _pack_root_names(directory):
+        hash_id = int(name, 16)
+        if hash_id in roots:
+            raise ValueError(f"Duplicate FHM root 0x{hash_id:08X} in {directory}.")
+        roots[hash_id] = directory / name
+
+    missing = {hash_id: path for path in source_roots if (hash_id := int(path.name, 16)) not in roots}
+    if roots and not missing:
+        return roots
+
+    candidates: dict[int, list[Path]] = {}
+    for package in sorted(directory.iterdir()):
+        if not package.is_dir() or not (package / PAC_ARCHIVE_METADATA_FILE_NAME).is_file():
+            continue
+        for name in _pack_root_names(package):
+            hash_id = int(name, 16)
+            candidates.setdefault(hash_id, []).append(package / name)
+    if not roots and not candidates:
+        raise ValueError(f"The unpacked reference folder has no FHM root metadata: {directory}")
+
+    for hash_id, source in missing.items():
+        matches = candidates.get(hash_id, [])
+        if len(matches) == 1:
+            roots[hash_id] = matches[0]
+        elif len(matches) > 1 and not _root_metadata_path(source).is_file():
+            packages = ", ".join(str(path.parent) for path in matches)
+            raise ValueError(
+                f"Multiple unpacked references for FHM 0x{hash_id:08X}: {packages}. "
+                "Supply the matching root metadata in the source or use the original package folder as the reference."
+            )
+    return roots
 
 
 def _load_root_sources(

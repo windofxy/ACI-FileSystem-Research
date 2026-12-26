@@ -29,6 +29,7 @@ FONT_BY_ORIGINAL_ACT_GROUP = {
     0x540C21C6: 'A_OTF_Shin_Go_Pr5_R30_radio',
     0x5F8C78FD: 'Futura_MdCn_BT20',
 }
+HUD_ACT_GROUP = 0x5F8E00D8
 SHARED_ACT_PATHS = {path.as_posix().casefold() for _, path in SHARED_ACTS}
 COMMON_ROOT = '0xdec73b58'
 DEFAULT_FONT_HASH = aci_hash('Default')
@@ -155,15 +156,17 @@ def _resolved_font(
 
 def _index_non_lumen(
     files: list[Path], reference: Path, report: Callable,
-) -> tuple[dict[str, str], dict[int, set[str]]]:
+) -> tuple[dict[str, str], dict[int, set[str]], set[int]]:
     by_path = {}
     by_key = defaultdict(set)
+    hud_keys = set()
     for index, path in enumerate(files, 1):
         report(index, len(files), f'Indexing dedicated text routes · {path.relative_to(reference)}')
         with path.open('rb') as stream:
             header = stream.read(0x24)
-            font = FONT_BY_ORIGINAL_ACT_GROUP.get(int.from_bytes(header[8:12], 'big'))
-            if not font:
+            group = int.from_bytes(header[8:12], 'big')
+            font = FONT_BY_ORIGINAL_ACT_GROUP.get(group)
+            if font is None and group != HUD_ACT_GROUP:
                 continue
             if len(header) != 0x24 or header[:4] != b'ACT\x00':
                 raise ValueError(f'Invalid reference ACT · {path.relative_to(reference)}')
@@ -173,11 +176,15 @@ def _index_non_lumen(
             table = stream.read(count * ACT_HASH_META_SIZE)
         if len(table) != count * ACT_HASH_META_SIZE:
             raise ValueError(f'Invalid reference ACT hash table · {path.relative_to(reference)}')
+        keys = (unpack_from('>I', table, offset)[0] for offset in range(0, len(table), ACT_HASH_META_SIZE))
+        if font is None:
+            # Shared ACTs can mix HUD and unrelated text after a merge.
+            hud_keys.update(keys)
+            continue
         by_path[path.relative_to(reference).as_posix().casefold()] = font
-        for offset in range(0, len(table), ACT_HASH_META_SIZE):
-            key, = unpack_from('>I', table, offset)
+        for key in keys:
             by_key[key].add(font)
-    return by_path, by_key
+    return by_path, by_key, hud_keys
 
 
 def scan_ace_text_charsets(
@@ -198,8 +205,11 @@ def scan_ace_text_charsets(
         if path.relative_to(reference).parts[0].casefold() == COMMON_ROOT:
             afs.update(_read_afs(path))
     names = _register_fonts(files['.uifont'], template)
+    hud_fonts = {
+        name for registered in names.values() for name in registered if re.fullmatch(r'HUD_\d+', name, re.IGNORECASE)
+    }
     movies = _movie_index(files['.lar'], reference)
-    dedicated_by_path, dedicated_by_key = _index_non_lumen(files['.act'], reference, report)
+    dedicated_by_path, dedicated_by_key, hud_keys = _index_non_lumen(files['.act'], reference, report)
     report(0, len(files['.lua']), 'Reading reference Lua bindings')
     ui_routes = defaultdict(set)
     for index, path in enumerate(sorted(files['.lua']), 1):
@@ -234,6 +244,7 @@ def scan_ace_text_charsets(
         for entry in act.entries:
             matched = False
             missing = False
+            is_hud = entry.hash_value in hud_keys
             for language, units in entry.value_code_units.items():
                 units = display_act_text_code_units(units)
                 codepoints = {
@@ -243,6 +254,8 @@ def scan_ace_text_charsets(
                 if not codepoints:
                     continue
                 fonts = {explicit_font} if explicit_font else set()
+                if is_hud:
+                    fonts.update(hud_fonts)
                 language_missing = False
                 if source_key in SHARED_ACT_PATHS:
                     fonts.update(dedicated_by_key.get(entry.hash_value, ()))

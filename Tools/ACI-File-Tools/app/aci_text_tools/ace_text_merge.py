@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 from errno import EEXIST, ENOTEMPTY
 from hashlib import sha256
@@ -17,9 +17,14 @@ from app.localization import write_file
 
 _write_lock = Lock()
 
+COMMON_TEXT_ACTS = (
+    ('DPL_UI_COMMON_TEXT', Path('0xfcc2ac23/0/0.act')),
+    ('DPL_UI_COMMON_TEXT_JP', Path('0x0ac159b1/0/0.act')),
+)
 SHARED_ACTS = (
     ('DPL_UI_MENU', Path('0x375ba2dc/0/160.act')),
     ('DPL_SFX', Path('0xe1a4891d/10/1.act')),
+    *COMMON_TEXT_ACTS,
 )
 
 
@@ -50,6 +55,7 @@ class MergePlan:
     delete: set[Path]
     expected: dict[Path, bytes | None]
     data: bytes
+    updated_rows: int = 0
 
 
 @dataclass
@@ -91,6 +97,7 @@ def _group_rows(container: ACETextContainer, names: tuple[str, ...]) -> dict[int
 
 def prepare_merge(
     base: Path, sources: list[MergeSource], output: Path, *, restore: bool, report,
+    original_base: Path | None = None, preserve_version: bool = False, allow_partial_languages: bool = False,
 ) -> MergePlan:
     base, output = base.resolve(), output.resolve()
     sources = [replace(item, original=item.original.resolve(), translated=item.translated.resolve()) for item in sources]
@@ -100,11 +107,22 @@ def prepare_merge(
         raise ValueError('The base, originals, translated sources, and merged output overlap.')
 
     base_data = base.read_bytes()
-    template = parse_ace_text_data(base_data, base)
+    template = parse_ace_text_data(base_data, base, decode_values=False)
     names = _language_names(template)
     expected = {base: sha256(base_data).digest()}
     if output != base:
         expected[output] = sha256(output.read_bytes()).digest() if output.exists() else None
+    original_base_groups = {}
+    if original_base is not None:
+        original_base = original_base.resolve()
+        original_data = base_data if original_base == base else original_base.read_bytes()
+        original_template = template if original_base == base else parse_ace_text_data(
+            original_data, original_base, decode_values=False,
+        )
+        if _language_names(original_template) != names or original_template.header.version != template.header.version:
+            raise ValueError(f'{base} does not match its original ACT version or language layout.')
+        expected[original_base] = sha256(original_data).digest()
+        original_base_groups = _group_rows(original_template, names)
 
     restore_files = {}
     delete_files = set()
@@ -138,10 +156,11 @@ def prepare_merge(
         descriptions_for_pair: list[list[str]] = []
         processed[pair] = descriptions_for_pair
 
-        stock = parse_ace_text_data(stock_data, item.original)
-        modified = parse_ace_text_data(modified_data, item.translated)
+        stock = parse_ace_text_data(stock_data, item.original, decode_values=False)
+        modified = parse_ace_text_data(modified_data, item.translated, decode_values=False)
         stock_names = set(_language_names(stock))
-        if (stock_names != set(_language_names(modified)) or not stock_names.issubset(names)
+        if (stock_names != set(_language_names(modified))
+                or (not allow_partial_languages and not stock_names.issubset(names))
                 or stock.header.version != modified.header.version or stock.header.version != template.header.version):
             raise ValueError(f'{item.description} has an incompatible ACT version or language layout.')
         latest = max(latest, stock.header.data_version)
@@ -155,22 +174,31 @@ def prepare_merge(
             raise ValueError(f'{item.description}: the translated ACT has different hashes from its original.')
         source_slots = tuple(index for index, name in enumerate(names) if name in stock_names)
         for key, rows in modified_groups.items():
-            if key in added_hashes:
-                changed_slots[key].update(slot for row in rows for slot in source_slots if row.values[slot] is not None)
+            original = stock_groups.get(key)
+            if original is not None and [row.label for row in rows] != [row.label for row in original]:
+                raise ValueError(f'{item.description}: the rows for 0x{key:08X} no longer match the original ACT.')
+            if original is None:
+                changed = {slot for row in rows for slot in source_slots if row.values[slot] is not None}
             else:
-                original = stock_groups[key]
-                if [row.label for row in rows] != [row.label for row in original]:
-                    raise ValueError(f'{item.description}: the rows for 0x{key:08X} no longer match the original ACT.')
-                for before, after in zip(original, rows):
+                changed = set()
+                for before, after in zip(original, rows, strict=True):
                     for slot in source_slots:
                         if before.values[slot] != after.values[slot]:
-                            changed_slots[key].add(slot)
+                            changed.add(slot)
                             if after.values[slot] is None:
                                 removed_hashes.add(key)
+            if changed:
+                changed_slots[key].update(changed)
+            # Shared ACTs contribute their translations, including rows from earlier merges.
             for row in dict.fromkeys(rows):
-                known_slots = source_slots
-                if key in added_hashes:
+                if original is None:
                     known_slots = tuple(slot for slot in source_slots if row.values[slot] is not None)
+                elif item.shared:
+                    known_slots = tuple(slot for slot in source_slots if slot in changed)
+                else:
+                    known_slots = source_slots
+                if not known_slots:
+                    continue
                 descriptions = variants[key].setdefault((row, known_slots), [])
                 descriptions.append(item.description)
                 descriptions_for_pair.append(descriptions)
@@ -178,6 +206,7 @@ def prepare_merge(
     report(len(sources), len(sources), 'Checking duplicate hashes')
     conflicts = []
     overlays = {}
+    updates: dict[int, dict[int, tuple[int, ...]]] = {}
     base_groups = _group_rows(template, names)
     merged_hashes = 0
     for key, slots in sorted(changed_slots.items()):
@@ -202,16 +231,29 @@ def prepare_merge(
                        for slot, options in enumerate(by_slot))
         row = replace(representative, values=values)
         if key in base_groups:
-            if any(existing.values[slot] != values[slot] for existing in base_groups[key] for slot in slots):
-                conflicts.append(f'0x{key:08X} · {row.label}: differs from the base ACT.')
-            else:
+            existing_rows = base_groups[key]
+            if all(existing.values[slot] == values[slot] for existing in existing_rows for slot in slots):
                 merged_hashes += 1
+                continue
+            stock_rows = original_base_groups.get(key, ())
+            if ([existing.label for existing in existing_rows] != [original.label for original in stock_rows]
+                    or any(existing.values[slot] not in (original.values[slot], values[slot])
+                           for existing, original in zip(existing_rows, stock_rows, strict=True) for slot in slots)):
+                conflicts.append(f'0x{key:08X} · {row.label}: differs from the base ACT.')
+                continue
+            updates[key] = {slot: value for slot, value in enumerate(values) if value is not None}
+            base_groups[key] = [replace(existing, values=tuple(
+                updates[key].get(slot, value) for slot, value in enumerate(existing.values)
+            )) for existing in existing_rows]
+            merged_hashes += 1
             continue
         overlays[key] = (row,)
         merged_hashes += 1
 
     # A header date can already be higher than all source ACTs.
-    priority = max(template.header.data_version, latest + 1) if merged_hashes else template.header.data_version
+    priority = template.header.data_version
+    if merged_hashes and not preserve_version:
+        priority = max(priority, latest + 1)
     if priority > 0xFFFFFFFF:
         raise ValueError('The merged ACT cannot have a DataVersion higher than its source ACTs.')
     added = sum(map(len, overlays.values()))
@@ -219,7 +261,7 @@ def prepare_merge(
         output, priority, merged_hashes, added, added - len(overlays), conflicts,
         restore_files, delete_files, expected, base_data,
     )
-    if not overlays and priority == template.header.data_version:
+    if not overlays and not updates and priority == template.header.data_version:
         return plan
 
     texts = list(template.texts)
@@ -229,6 +271,22 @@ def prepare_merge(
         (text.text_index, name)
         for text in texts for name, offset in zip(names, text.text_offsets) if not offset
     }
+    references = Counter(entry.text_index for entry in template.entries)
+    for entry_index, entry in enumerate(template.entries):
+        changes = updates.get(entry.hash_value)
+        if not changes:
+            continue
+        index = entry.text_index
+        if references[index] > 1:
+            # A different hash can point at the same text row. Keep its values intact.
+            new_index = len(texts)
+            texts.append(replace(texts[index], text_index=new_index))
+            entries[entry_index] = replace(entry, text_index=new_index)
+            absent.update((new_index, name) for name in names if (index, name) in absent)
+            index = new_index
+        overrides[index] = {names[slot]: list(value) for slot, value in changes.items()}
+        absent.difference_update((index, names[slot]) for slot in changes)
+        plan.updated_rows += 1
     for key, rows in overlays.items():
         for row in rows:
             index = len(texts)
@@ -241,7 +299,7 @@ def prepare_merge(
     plan.data = build_ace_text_binary(
         merged, ACETextJsonImport(str(base), {}, overrides), absent_values=absent, template_data=base_data,
     )
-    parsed = parse_ace_text_data(plan.data, output)
+    parsed = parse_ace_text_data(plan.data, output, decode_values=False)
     parsed_groups = _group_rows(parsed, names)
     if (parsed.header.data_version != priority or parsed_groups.keys() != base_groups.keys() | overlays.keys()
             or any(parsed_groups[key] != rows for key, rows in base_groups.items())
@@ -259,41 +317,46 @@ def prepare_folder_merge(
     if output.is_relative_to(reference) or reference.is_relative_to(output):
         raise ValueError('Choose separate reference and output folders.')
 
-    def act_path(folder: Path, relative: Path) -> Path:
+    def act_path(folder: Path, relative: Path, *, required: bool = True) -> Path:
         path = (folder / relative).resolve()
         if not path.is_relative_to(folder) or path.suffix.lower() != '.act':
             raise ValueError(f'Invalid ACT path in {folder}: {relative}')
-        if not path.is_file():
+        if (required or path.exists()) and not path.is_file():
             raise FileNotFoundError(f'ACT file not found: {path}')
         return path
 
-    outputs = {act_path(output, path): name for name, path in SHARED_ACTS}
+    common_paths = {path for _, path in COMMON_TEXT_ACTS}
+    outputs = {act_path(output, path, required=False): (name, act_path(reference, path), path in common_paths)
+               for name, path in SHARED_ACTS}
     if len(outputs) != len(SHARED_ACTS):
-        raise ValueError('The two shared ACTs must be separate files.')
+        raise ValueError('The shared ACT targets must be separate files.')
+    missing = {target for target in outputs if not target.is_file()}
     pairs = []
     seen = set()
-    expected = {}
-    for _, path in SHARED_ACTS:
-        original = act_path(reference, path)
-        expected[original] = sha256(original.read_bytes()).digest()
+    expected = dict.fromkeys(missing)
     for name, relative in sources:
         original = act_path(reference, relative)
-        translated = act_path(output, relative)
+        translated = act_path(output, relative, required=False)
         if translated in seen:
             raise ValueError(f'Duplicate configured ACT path: {relative}')
         seen.add(translated)
+        if translated in missing:
+            continue
+        if not translated.is_file():
+            raise FileNotFoundError(f'ACT file not found: {translated}')
         pairs.append(MergeSource(name, original, translated, translated in outputs))
 
     plans = []
     restore_files = {}
     delete_files = set()
-    for target, name in outputs.items():
+    for target, (name, original, common_text) in outputs.items():
         def progress(current, total, message):
             report(current, total, f'{name} · {message}')
 
         plan = prepare_merge(
-            target, [source for source in pairs if source.translated != target],
-            target, restore=restore, report=progress,
+            original if target in missing else target, [source for source in pairs if source.translated != target],
+            target, restore=restore, report=progress, original_base=original,
+            preserve_version=common_text, allow_partial_languages=common_text,
         )
         for path, digest in plan.expected.items():
             if path in expected and expected[path] != digest:

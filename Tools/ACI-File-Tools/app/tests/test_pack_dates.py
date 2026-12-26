@@ -7,7 +7,8 @@ import unittest
 from app.pack_dates import PackDates, load_pack_dates
 from app.pac_builder import pack_directory_to_pac, preview_pac_pack_info
 from app.pac_parser import (
-    _DPL_HEADER_STRUCT, _FHM_HEADER_STRUCT, get_child_container, get_item_payload, parse_fhm_container, parse_pac_file, parse_tss_file,
+    PAC_ARCHIVE_METADATA_FILE_NAME, _DPL_HEADER_STRUCT, _FHM_HEADER_STRUCT, get_child_container,
+    get_item_payload, parse_fhm_container, parse_pac_file, parse_tss_file,
     read_fhm_blob,
 )
 from app.packer import archive_output_path, pack_archive
@@ -153,6 +154,40 @@ class PackDatesTest(unittest.TestCase):
         self.assertEqual(tss.pac_file.fhm_headers[0].date_raw, 2025010101)
         with self.assertRaisesRegex(ValueError, 'output file path'):
             archive_output_path(str(output.parent), 'TSS')
+
+    def test_sparse_tss_uses_root_and_item_metadata_from_a_nested_reference_package(self):
+        package_marker = {'Archive': {'FileName': 'NPWR04428_00-0.tss'}}
+        (self.source / PAC_ARCHIVE_METADATA_FILE_NAME).write_text(json.dumps(package_marker), encoding='utf-8')
+        root = self.source / '0x00000001'
+        for index, data in enumerate((b'original', b'unchanged sibling')):
+            (root / f'{index}.bin').write_bytes(data)
+            (root / f'{index}.metadata.json').write_text(json.dumps({
+                'FHMItemHeader': {'Index': index, 'ItemType': 0},
+                'FHMItemDataHeader': {'Size': len(data), 'MemoryIndex': 0, 'MemoryType': 0, 'Alignment': 16},
+            }), encoding='utf-8')
+        sparse = self.base / 'NPWR04428_00-15'
+        changed = sparse / '0x00000001' / '0.bin'
+        changed.parent.mkdir(parents=True)
+        changed.write_bytes(b'edited')
+        target = self.base / 'nested-reference.tss'
+
+        pack_archive('TSS', sparse, target, None, overwrite=False,
+                     unpacked_reference=self.source.parent, compact_diff=True)
+
+        archive = parse_tss_file(target).pac_file
+        header, = archive.fhm_headers
+        blob = read_fhm_blob(archive, header)
+        self.assertEqual([get_item_payload(blob, item) for item in parse_fhm_container(blob).items],
+                         [b'edited', b'unchanged sibling'])
+        self.assertEqual(list(sparse.rglob('*.json')), [])
+
+        other = self.source.with_name('NPWR04428_00-1')
+        write_source(other)
+        (other / PAC_ARCHIVE_METADATA_FILE_NAME).write_text(json.dumps({
+            'Archive': {'FileName': 'NPWR04428_00-1.tss'},
+        }), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, r'Multiple unpacked references for FHM 0x00000001'):
+            load_tss_pack_source(sparse, reference_dir=self.source.parent)
 
     def test_slot_15_patch_uses_a_separate_file_and_requires_its_own_overwrite_approval(self):
         target = self.base / SLOT_15_TSS

@@ -418,9 +418,9 @@ def parse_ace_text(path: str | Path, *, code_unit_languages: frozenset[str] | No
 
 
 def parse_ace_text_data(
-    data: bytes, source: str | Path, *, code_unit_languages: frozenset[str] | None = None,
+    data: bytes, source: str | Path, *, code_unit_languages: frozenset[str] | None = None, decode_values: bool = True,
 ) -> ACETextContainer:
-    """Parse the ACT; a language selection requests raw code units only for those languages."""
+    """Parse ACT code units and optionally build display strings for an unfiltered read."""
     source_path = Path(source)
     if len(data) < ACT_HEADER_SIZE:
         raise ValueError(f"{source_path.name} is too small to be a valid ACEText file.")
@@ -511,7 +511,7 @@ def parse_ace_text_data(
             if code_unit_languages is None or language_name in code_unit_languages:
                 code_units = _read_utf16be_code_units(data, text_offset)
                 value_code_units[language_name] = code_units
-                if code_unit_languages is None:
+                if code_unit_languages is None and decode_values:
                     values[language_name] = _decode_utf16be_code_units_for_view(display_act_text_code_units(code_units))
             elif not 0 <= text_offset < len(data):
                 raise ValueError(f"String offset 0x{text_offset:X} is outside the ACEText buffer.")

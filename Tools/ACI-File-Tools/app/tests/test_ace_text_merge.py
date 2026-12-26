@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -75,47 +76,75 @@ class ACETextMergeTests(unittest.TestCase):
             self.assertEqual(base.read_bytes(), before)
             self.assertEqual(parse_ace_text(translated).entries[0].values['JP'], '再开始')
 
-    def test_folder_merge_preserves_both_shared_translations_and_can_repeat(self):
+    def test_folder_merge_preserves_shared_translations_and_can_repeat(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             reference, output = root / 'reference', root / 'output'
-            menu, sfx = (path for _, path in SHARED_ACTS)
             mission = Path('0x00000001/13.act')
             excluded = Path('0x00000002/13.act')
-            sources = [('Menu', menu), ('SFX', sfx), ('Mission', mission)]
-            for path, key, jp in ((menu, 1, '标题'), (sfx, 2, '共享'), (mission, 3, '任务'), (excluded, 4, '排除')):
-                order = ('US', 'JP') if path in (mission, excluded) else ('JP', 'US', 'FR')
+            sources = [*SHARED_ACTS, ('Mission', mission)]
+            for key, (_, path) in enumerate([*sources, ('Excluded', excluded)], 1):
+                order = ('JP', 'US', 'FR') if key <= 3 else ('US', 'JP')
                 write_act(reference / path, [(key, '原版', 'Stock')], key, order)
-                write_act(output / path, [(key, jp, 'Stock')], key, order)
+                write_act(output / path, [(key, f'译文{key}', 'Stock')], key, order)
             (output / mission.with_suffix('.metadata.json')).write_text('{}', encoding='utf-8')
             excluded_data = (output / excluded).read_bytes()
 
             plan = prepare_folder_merge(reference, output, sources, restore=True, report=report)
             self.assertEqual(plan.restore, {(output / mission): reference / mission})
             self.assertEqual(plan.delete, set())
-            self.assertEqual([target.added_rows for target in plan.outputs], [2, 2])
+            self.assertEqual([target.added_rows for target in plan.outputs], [4, 4, 4, 4])
             backup = apply_merge(plan, root / 'backup', report)
             self.assertTrue((backup / 'files.json').is_file())
-            for path in (menu, sfx):
+            for _, path in SHARED_ACTS:
                 act = parse_ace_text(output / path)
-                self.assertEqual([row.values['JP'] for row in act.entries], ['标题', '共享', '任务'])
-                self.assertEqual(act.entries[-1].text_offsets[1:], [0, 0])
+                self.assertEqual([row.values['JP'] for row in act.entries], [f'译文{key}' for key in range(1, 6)])
+                self.assertTrue(all(not act.entries[-1].text_offsets[language.index]
+                                    for language in act.languages if language.name != 'JP'))
             self.assertEqual((output / mission).read_bytes(), (reference / mission).read_bytes())
             self.assertEqual((output / excluded).read_bytes(), excluded_data)
 
             plan = prepare_folder_merge(reference, output, sources, restore=True, report=report)
             self.assertIsNone(apply_merge(plan, root / 'backup', report))
 
+    def test_common_text_targets_update_stock_slots_and_use_their_own_languages(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            reference, output = root / 'reference', root / 'output'
+            menu, sfx, common, common_jp = (path for _, path in SHARED_ACTS)
+            stock_rows = [(1, '原名', 'Name'), (2, '原文', 'Other')]
+            translated_rows = [(1, '远东战线', 'Name'), (2, '另一译文', 'Other')]
+            for path in (menu, sfx, common, common_jp):
+                langs = ('US', 'JP') if path == common_jp else ('JP', 'US', 'FR')
+                write_act(reference / path, stock_rows, 10, langs)
+            write_act(output / menu, translated_rows, 20, ('JP', 'US', 'FR'))
+            write_act(output / common, [stock_rows[0], (2, '已有译文', 'Other')], 10, ('JP', 'US', 'FR'))
+
+            plan = prepare_folder_merge(reference, output, [SHARED_ACTS[0], SHARED_ACTS[-1]],
+                                        restore=True, report=report)
+            self.assertEqual(plan.restore, {})
+            self.assertEqual(plan.delete, set())
+            self.assertFalse((output / common_jp).exists())
+            self.assertEqual(plan.outputs[2].updated_rows, 1)
+            self.assertIn('differs from the base ACT', plan.outputs[2].conflicts[0])
+            self.assertEqual(plan.outputs[3].updated_rows, 2)
+            apply_merge(plan, root / 'backup', report)
+
+            for path, translated in ((common, '已有译文'), (common_jp, '另一译文')):
+                act = parse_ace_text(output / path)
+                self.assertEqual(act.header.data_version, 10)
+                self.assertEqual([entry.values['JP'] for entry in act.entries], ['远东战线', translated])
+                self.assertEqual([entry.values['US'] for entry in act.entries], ['Name', 'Other'])
+            self.assertEqual([language.name for language in parse_ace_text(output / common_jp).languages], ['US', 'JP'])
+
     def test_folder_merge_deletes_acts_without_metadata_and_prunes_empty_fhm_directories(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             reference, output = root / 'reference', root / 'output'
-            menu, sfx = (path for _, path in SHARED_ACTS)
             generated = Path('0x00000003/0/13.act')
             unchanged = Path('0x00000004/13.act')
-            for path, key, text in (
-                (menu, 1, '标题'), (sfx, 2, '共享'), (generated, 3, '生成'), (unchanged, 4, '原版'),
-            ):
+            rows = [(path, '译文') for _, path in SHARED_ACTS] + [(generated, '生成'), (unchanged, '原版')]
+            for key, (path, text) in enumerate(rows, 1):
                 write_act(reference / path, [(key, '原版', 'Stock')], key)
                 write_act(output / path, [(key, text, 'Stock')], key)
             generated_act = output / generated
@@ -142,17 +171,17 @@ class ACETextMergeTests(unittest.TestCase):
             self.assertEqual(retained_file.read_bytes(), b'payload')
             self.assertTrue(unrelated_root.is_dir())
             self.assertTrue((reference / generated).is_file())
-            self.assertEqual((backup / '002-13.act').read_bytes(), before)
-            self.assertEqual((backup / '003-13.act').read_bytes(), unchanged_before)
-            self.assertTrue((backup / 'files.json').is_file())
+            saved = json.loads((backup / 'files.json').read_text(encoding='utf-8'))
+            self.assertEqual((backup / saved[str(generated_act)]).read_bytes(), before)
+            self.assertEqual((backup / saved[str(unchanged_act)]).read_bytes(), unchanged_before)
 
     def test_folder_merge_rejects_metadata_changed_after_preview(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             reference, output = root / 'reference', root / 'output'
-            menu, sfx = (path for _, path in SHARED_ACTS)
             generated = Path('0x00000003/13.act')
-            for path, key, text in ((menu, 1, '标题'), (sfx, 2, '共享'), (generated, 3, '生成')):
+            rows = [(path, '译文') for _, path in SHARED_ACTS] + [(generated, '生成')]
+            for key, (path, text) in enumerate(rows, 1):
                 write_act(reference / path, [(key, '原版', 'Stock')], key)
                 write_act(output / path, [(key, text, 'Stock')], key)
             metadata = output / generated.with_suffix('.metadata.json')
@@ -165,7 +194,7 @@ class ACETextMergeTests(unittest.TestCase):
                 apply_merge(plan, root / 'backup', report)
             self.assertTrue((output / generated).is_file())
 
-    def test_failed_second_shared_write_rolls_back_first_shared_act(self):
+    def test_failed_shared_write_rolls_back_previous_shared_acts(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             reference, output = root / 'reference', root / 'output'
@@ -175,14 +204,14 @@ class ACETextMergeTests(unittest.TestCase):
                 write_act(output / path, [(key, '翻译', 'Stock')], 1)
             original_bytes = {output / path: (output / path).read_bytes() for _, path in sources}
             plan = prepare_folder_merge(reference, output, sources, restore=False, report=report)
-            self.assertEqual([target.added_rows for target in plan.outputs], [1, 1])
+            self.assertEqual([target.added_rows for target in plan.outputs], [3, 3, 3, 3])
 
-            def fail_second(path, writer):
-                if path == plan.outputs[1].output:
-                    raise OSError('simulated second output failure')
+            def fail_last(path, writer):
+                if path == plan.outputs[-1].output:
+                    raise OSError('simulated final output failure')
                 return write_file(path, writer)
 
-            with patch('app.aci_text_tools.ace_text_merge.write_file', side_effect=fail_second):
-                with self.assertRaisesRegex(OSError, 'simulated second output failure'):
+            with patch('app.aci_text_tools.ace_text_merge.write_file', side_effect=fail_last):
+                with self.assertRaisesRegex(OSError, 'simulated final output failure'):
                     apply_merge(plan, root / 'backup', report)
             self.assertEqual({path: path.read_bytes() for path in original_bytes}, original_bytes)

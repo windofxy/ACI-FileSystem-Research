@@ -80,6 +80,29 @@ class ACETextCharsetTests(unittest.TestCase):
         self.assertEqual(lmb.requested_fonts('dt_001', 'type_title'), {'Futura_MdCn_BT28'})
         self.assertEqual(lmb.requested_fonts('dt_001', None), {'Futura_MdCn_BT20', 'Futura_MdCn_BT28'})
 
+    def test_hud_fallback_uses_original_keys_in_both_merged_acts(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            reference, content = root / 'original', root / 'translation'
+            reference.mkdir()
+            template = reference / 'common.uifont'
+            hud_fonts = ('HUD_12', 'HUD_14', 'HUD_18', 'HUD_22')
+            write_fonts(template, (*hud_fonts, 'A_OTF_Shin_Go_Pr5_R20'))
+            score = aci_hash('HUD_MISSION_SCORE')
+            other = aci_hash('UnresolvedMenuText')
+            sfx = Path('0xe1a4891d/10/1.act')
+            menu = Path('0x375ba2dc/0/160.act')
+            write_act(reference / sfx, [(score, 'SCORE', '')], 0x5F8E00D8)
+            write_act(content / sfx, [(score, '分数', ''), (other, '未', '')], 0x5F8E0174)
+            write_act(content / menu, [(score, '得分', '')], 0x5F8E0173)
+
+            result = scan_ace_text_charsets(reference, content, parse_uifont(template), report)
+
+            self.assertEqual(result.by_font, {name: set(map(ord, '分数得')) for name in hud_fonts})
+            self.assertEqual(result.matched_count, 2)
+            self.assertEqual(result.unresolved_count, 1)
+            self.assertEqual(result.unresolved_codepoints, {ord('未')})
+
     def test_sparse_content_uses_original_bindings_and_per_language_afs(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
