@@ -38,7 +38,7 @@ The importer reads every language in the folder, replaces CJK and Cyrillic codep
 
 Enable **Set priority above reference UIFonts** to scan either reference folder or both when generating a preview. The **ACEText reference folder** supplies unpacked UIFonts, including those in subfolders. The scan skips an existing UIFont at the output path. In the optional **TSS reference folder**, put the original `NPWR04428_00-0.tss` through `NPWR04428_00-14.tss` files directly in the folder. The scan checks the effective FHM roots across the regional startup and full-slot profiles. The preview shows the highest priority found plus one, written at ACF header offset `0x08`. Both folders and the checkbox are saved with the preset.
 
-**Text** includes ACT viewing, JSON and ParaTranz conversion, batch translation with UTF-16BE charset exports, and ACETable viewing, editing and LVST export.
+**Text** includes ACT viewing, JSON and ParaTranz conversion, batch translation with UTF-16BE charset exports, and ACETable viewing, editing and LVST export. ACT strings that use the game's `E020` XOR protection are decoded for viewing, event text and exports.
 
 **Game Events** reads unpacked TSS folders and resolves effective activity roots using the selected runtime load profile. Switch views to compare schedules, ranking rules, challenges, drop rewards and reward catalogs across packages. Edit schedule windows and export modified LVST files with their relative paths. [Game event configuration](Docs/Game_Event_Configuration.md)
 

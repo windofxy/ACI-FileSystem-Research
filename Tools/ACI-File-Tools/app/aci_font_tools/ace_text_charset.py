@@ -11,7 +11,7 @@ from typing import Callable
 
 from app.aci_hash import aci_hash
 from app.aci_text_tools.ace_text_merge import SHARED_ACTS
-from app.aci_text_tools.ace_text_parser import ACT_HASH_META_SIZE, parse_ace_text
+from app.aci_text_tools.ace_text_parser import ACT_HASH_META_SIZE, display_act_text_code_units, parse_ace_text
 from .lmb_text import LMBMovie, parse_lmb_movie
 from .lua_text_bindings import read_lua_text_bindings
 from .uifont_builder import _is_cjk_or_kana_codepoint
@@ -235,6 +235,7 @@ def scan_ace_text_charsets(
             matched = False
             missing = False
             for language, units in entry.value_code_units.items():
+                units = display_act_text_code_units(units)
                 codepoints = {
                     value for value in units
                     if unicodedata.category(chr(value))[0] != 'C' and value not in {0x2028, 0x2029}

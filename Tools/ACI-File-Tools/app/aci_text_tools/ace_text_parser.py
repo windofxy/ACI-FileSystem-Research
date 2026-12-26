@@ -12,7 +12,9 @@ import unicodedata
 
 ACT_HEADER_SIZE = 0x24
 ACT_HASH_META_SIZE = 0x0C
-ENCODED_ACT_TEXT_LABEL = '[Encoded ACT text]'
+ENCODED_ACT_TEXT_MARKER = 0xE020
+DECODED_ACT_TEXT_MARKER = 0xE021
+ENCODED_ACT_TEXT_XOR_CONSTANT = 0x5670
 
 
 @dataclass(frozen=True)
@@ -146,13 +148,30 @@ def _export_code_unit(code_unit: int) -> str:
 
 
 def _paratranz_json_string_from_code_units(code_units: list[int]) -> str:
-    if is_encoded_act_text(code_units):
-        return encode_basestring(ENCODED_ACT_TEXT_LABEL)
-    return _json_string_from_code_units(code_units)
+    return _json_string_from_code_units(display_act_text_code_units(code_units))
 
 
 def is_encoded_act_text(code_units: list[int]) -> bool:
-    return len(code_units) >= 2 and code_units[0] == 0xE020 and code_units[1] == 0x0001
+    return len(code_units) >= 2 and code_units[0] == ENCODED_ACT_TEXT_MARKER
+
+
+def decode_encoded_act_text(code_units: list[int]) -> list[int] | None:
+    """Decode the in-place ACT text format handled by the game's ACEText reader."""
+    if len(code_units) < 2:
+        return None
+    if code_units[0] == DECODED_ACT_TEXT_MARKER:
+        return list(code_units[2:])
+    if code_units[0] != ENCODED_ACT_TEXT_MARKER:
+        return None
+    payload_size = len(code_units) - 2
+    total = payload_size + code_units[1]
+    key = ((total >> 19) ^ total ^ ENCODED_ACT_TEXT_XOR_CONSTANT) & 0xFFFF
+    return [code_unit ^ key for code_unit in code_units[2:]]
+
+
+def display_act_text_code_units(code_units: list[int]) -> list[int]:
+    decoded = decode_encoded_act_text(code_units)
+    return list(code_units) if decoded is None else decoded
 
 
 def build_ulysses_ace_text_json_text(container: ACETextContainer) -> str:
@@ -170,7 +189,7 @@ def build_ulysses_ace_text_json_text(container: ACETextContainer) -> str:
             suffix = "," if language_index < len(language_items) - 1 else ""
             lines.append(
                 f"      {json.dumps(language, ensure_ascii=False)}: "
-                f"{_json_string_from_code_units(entry.value_code_units.get(language, []))}{suffix}"
+                f"{_json_string_from_code_units(display_act_text_code_units(entry.value_code_units.get(language, [])))}{suffix}"
             )
         lines.append("    }")
         lines.append(f"  }}{',' if entry_index < len(container.entries) - 1 else ''}")
@@ -291,7 +310,7 @@ def build_ulysses_ace_text_total_json_text(export_entries: list[tuple[str, ACETe
             suffix = "," if language_index < len(language_items) - 1 else ""
             lines.append(
                 f"      {json.dumps(language, ensure_ascii=False)}: "
-                f"{_json_string_from_code_units(code_units)}{suffix}"
+                f"{_json_string_from_code_units(display_act_text_code_units(code_units))}{suffix}"
             )
         lines.append("    }")
         lines.append(f"  }}{',' if entry_index < len(merged_items) - 1 else ''}")
@@ -493,7 +512,7 @@ def parse_ace_text_data(
                 code_units = _read_utf16be_code_units(data, text_offset)
                 value_code_units[language_name] = code_units
                 if code_unit_languages is None:
-                    values[language_name] = _decode_utf16be_code_units_for_view(code_units)
+                    values[language_name] = _decode_utf16be_code_units_for_view(display_act_text_code_units(code_units))
             elif not 0 <= text_offset < len(data):
                 raise ValueError(f"String offset 0x{text_offset:X} is outside the ACEText buffer.")
 

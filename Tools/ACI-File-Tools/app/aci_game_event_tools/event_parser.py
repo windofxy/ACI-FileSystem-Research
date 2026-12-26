@@ -18,6 +18,7 @@ TIME_TYPES = (LVSTColumnType.DATE, LVSTColumnType.TIME, LVSTColumnType.DATE, LVS
 STANDARD_WINDOW = (0x72B5C53E, 0xC3649538, 0xEC64C9A0, 0x5DB599A6)
 SCHEDULE_WINDOW = (0xC9593D6F, 0xDF8C1FB7, 0x8CA04356, 0x38A4B1DD)
 KNOWN_LABELS = {0x184A15D3: 'DebugRegulationName_cw1', 0x1509330A: 'DebugRegulationName_cw2', 0x55BE208C: 'DebugRegulationName_tc1'}
+ENCODED_TEXT_PLACEHOLDERS = ('\uE020\x01', '[[U+E020]][[U+0001]]', '[Encoded ACT text]')
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,8 +109,6 @@ class TextReference:
 
 
 def _plaintext(entry: ACETextEntry, language: str) -> str:
-    if entry.value_code_units.get(language, [])[:2] == [0xE020, 0x0001]:
-        return ''
     return entry.values.get(language, '').strip()
 
 
@@ -163,7 +162,7 @@ class EventText:
                     continue
                 for field in ('translation', 'original'):
                     value = entry.get(field)
-                    if isinstance(value, str) and value.strip() and not value.startswith(('\uE020\x01', '[[U+E020]][[U+0001]]')):
+                    if isinstance(value, str) and value.strip() and not value.startswith(ENCODED_TEXT_PLACEHOLDERS):
                         self.translations[entry['key']] = value
                         break
 

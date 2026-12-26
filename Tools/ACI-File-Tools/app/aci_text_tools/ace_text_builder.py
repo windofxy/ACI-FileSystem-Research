@@ -8,7 +8,9 @@ import json
 from pathlib import Path
 import re
 
-from .ace_text_parser import ACETextContainer, _read_utf16be_code_units, build_ace_text_export_entries, parse_ace_text
+from .ace_text_parser import (
+    ACETextContainer, _read_utf16be_code_units, build_ace_text_export_entries, display_act_text_code_units, parse_ace_text,
+)
 
 
 ACE_TEXT_MAGIC = b"ACT\x00"
@@ -241,7 +243,7 @@ def build_applied_paratranz_translation_charset_code_units_partitioned(
         elif isinstance(fallback_language, str) and fallback_language:
             fallback_code_units = entry.value_code_units.get(fallback_language, [])
             if fallback_code_units:
-                code_units = list(fallback_code_units)
+                code_units = display_act_text_code_units(fallback_code_units)
         if code_units is None:
             continue
 
@@ -417,7 +419,7 @@ def load_ace_text_paratranz_import(
         elif isinstance(fallback_language, str) and fallback_language:
             fallback_code_units = entry.value_code_units.get(fallback_language, [])
             if fallback_code_units:
-                code_units = list(fallback_code_units)
+                code_units = display_act_text_code_units(fallback_code_units)
         if code_units is None:
             continue
 

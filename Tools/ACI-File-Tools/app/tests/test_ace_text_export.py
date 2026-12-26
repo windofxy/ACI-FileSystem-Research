@@ -30,7 +30,7 @@ class ACETextExportTests(unittest.TestCase):
         self.assertEqual(units, [0x3000, 0x22, 0x5C, 0xE000, 0xD800, 0x0A])
         self.assertEqual(json.loads(_json_string_from_code_units(units)), '\u3000"\\[[U+E000]][[U+D800]][[U+000A]]')
 
-    def test_batch_paratranz_export_labels_encoded_text_and_preserves_translation_progress(self):
+    def test_batch_paratranz_export_decodes_text_and_preserves_translation_progress(self):
         with TemporaryDirectory() as directory:
             source, target = (Path(directory) / name for name in ('source', 'target'))
             marked = '\ue020\x01\u5607'
@@ -44,10 +44,10 @@ class ACETextExportTests(unittest.TestCase):
             for name in ('events.act.paratranz.json', 'Total.paratranz.json'):
                 marked_row, mixed_row, plain_row = json.loads((target / name).read_text(encoding='utf-8'))
                 self.assertEqual(marked_row, {
-                    'key': 'radio_7', 'original': '[Encoded ACT text]', 'context': '[Encoded ACT text]',
+                    'key': 'radio_7', 'original': 'u', 'context': 'u',
                     'translation': '译文', 'stage': 3,
                 })
-                self.assertEqual((mixed_row['original'], mixed_row['context']), ('[Encoded ACT text]', '日本語'))
+                self.assertEqual((mixed_row['original'], mixed_row['context']), ('u', '日本語'))
                 self.assertEqual((plain_row['original'], plain_row['context']), ('Plain', '通常'))
 
     def test_batch_paratranz_export_takes_translations_and_stages_from_total(self):

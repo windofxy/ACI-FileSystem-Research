@@ -17,9 +17,8 @@ from app.aci_text_tools.ace_text_builder import (
     export_utf16be_charset_code_units,
 )
 from app.aci_text_tools.ace_text_parser import (
-    ENCODED_ACT_TEXT_LABEL,
     build_ace_text_export_entries, export_ace_text_json, export_ace_text_paratranz_json,
-    export_ace_text_total_json, export_ace_text_total_paratranz_json, is_encoded_act_text, parse_ace_text,
+    export_ace_text_total_json, export_ace_text_total_paratranz_json, parse_ace_text,
 )
 from app.localization import choose_output, read_json, write_file, write_json
 from app.pac_parser import list_resource_type_infos
@@ -175,8 +174,7 @@ class ACETextPage:
             for index, entry in enumerate(self.container.entries)
             if not query or any(query in value.casefold() for value in (
                 entry.hash_label, entry.text_label, f'0x{entry.hash_value:08X}',
-                *(ENCODED_ACT_TEXT_LABEL if is_encoded_act_text(entry.value_code_units[language]) else value
-                  for language, value in entry.values.items()),
+                *entry.values.values(),
             ))
         ]
         selected = rows[0]['id'] if rows else None
@@ -207,8 +205,6 @@ class ACETextPage:
             for language, value in entry.values.items():
                 with ui.element('div').classes('text-value'):
                     ui.label(language).classes('text-primary')
-                    if is_encoded_act_text(entry.value_code_units[language]):
-                        value = ENCODED_ACT_TEXT_LABEL
                     ui.label(value).classes('whitespace-pre-wrap break-words')
 
     async def export(self, paratranz: bool) -> None:

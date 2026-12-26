@@ -91,10 +91,9 @@ def _read_titles(roots: list[PACDirectoryEntry], notices: list[str]) -> dict[str
             label = entry.hash_label.casefold()
             if not label.startswith(('msnnamelocal_', 'msnname_')):
                 continue
-            # Skip encrypted values. The mission code remains available without an ACT.
             title = next((
                 entry.values[lang].strip() for lang in ('US', 'JP')
-                if entry.values.get(lang, '').strip() and entry.value_code_units[lang][:1] != [0xE020]
+                if entry.values.get(lang, '').strip()
             ), '')
             priority = table.header.data_version
             if title and (label not in values or priority > values[label][0]):
